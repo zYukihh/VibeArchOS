@@ -1,0 +1,40 @@
+#!/bin/sh
+# Sesión de greeter para greetd: arranca un Hyprland mínimo como usuario
+# `greeter` y lanza dentro el greeter propio de Quickshell (qs-greeter).
+set -eu
+
+CONFIG="${QS_GREETER_COMPOSITOR_CONFIG:-/etc/qs-greeter/hyprland.lua}"
+
+# Directorio de ejecución y HOME propios del greeter (greetd puede no darnos
+# un entorno utilizable para el usuario greeter).
+RUNTIME="/tmp/qs-greeter-runtime-$(id -u)"
+mkdir -p "$RUNTIME/home"
+chmod 700 "$RUNTIME"
+export XDG_RUNTIME_DIR="$RUNTIME"
+export HOME="$RUNTIME/home"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_HOME="$HOME/.local/share"
+mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+unset WAYLAND_DISPLAY DISPLAY
+
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Hyprland
+export XDG_SESSION_DESKTOP=qs-greeter
+export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+export QT_QPA_PLATFORM=wayland
+
+# Log de arranque del greeter (útil para depurar desde la sesión de usuario).
+LOG="${QS_GREETER_LOG:-/tmp/qs-greeter.log}"
+if ( : >>"$LOG" ) 2>/dev/null; then
+    exec >>"$LOG" 2>&1
+    echo "=== qs-greeter-session $(date -Iseconds) uid=$(id -u) GREETD_SOCK=${GREETD_SOCK:-unset} ==="
+fi
+
+cd /
+
+if command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- /usr/bin/start-hyprland -- -c "$CONFIG"
+fi
+exec /usr/bin/start-hyprland -- -c "$CONFIG"

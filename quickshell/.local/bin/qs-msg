@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# qs-msg: envía un comando al shell Quickshell en ejecución.
+# Uso: qs-msg <función> [argumentos...]
+# Las funciones se escriben en kebab-case (bar-hide, osd-volume, panel-open…)
+# y se traducen a camelCase para `qs ipc call`.
+set -uo pipefail
+
+if ! command -v qs >/dev/null 2>&1; then
+    echo "qs-msg: no se encontró el binario 'qs' (Quickshell)" >&2
+    exit 127
+fi
+
+if (($# < 1)); then
+    echo "Uso: $(basename "$0") <función> [argumentos...]" >&2
+    exit 2
+fi
+
+fn="$1"; shift
+camel="$(printf '%s' "$fn" | awk -F- '{ out=$1; for (i=2; i<=NF; i++) out = out toupper(substr($i,1,1)) substr($i,2); print out }')"
+exec qs ipc call shell "$camel" "$@"

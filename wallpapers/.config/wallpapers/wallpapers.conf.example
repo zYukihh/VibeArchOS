@@ -1,0 +1,14 @@
+# Configuración local de fondos (copia este archivo como wallpapers.conf).
+# Acepta vídeos (mp4/webm/mkv/mov) e imágenes (jpg/png/webp/bmp/avif/gif).
+#
+# `dir` puede repetirse; las rutas relativas se resuelven al primer `dir`.
+dir = ~/.config/wallpapers/custom
+#
+# Monitor cuya imagen/fotograma define la paleta global del escritorio (opcional).
+# Si se omite, se usa el último monitor aplicado.
+palette_output = DP-1
+#
+# Fondo por monitor (nombre de salida de Hyprland). Si falta la asignación o el
+# archivo no existe, se usa el primer archivo multimedia encontrado en `dir`.
+# DP-1 = mi-fondo.mp4
+# HDMI-A-1 = otro-fondo.mp4

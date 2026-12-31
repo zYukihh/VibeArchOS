@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Historial del portapapeles para el shell Quickshell.
+
+Modos:
+  qs-clipboard-capture                demonio: vigila texto e imágenes con wl-paste
+  qs-clipboard-capture --clear        vacía el historial
+  qs-clipboard-capture --remove <ts>  elimina una entrada por su marca de tiempo
+  qs-clipboard-capture --ingest-text  (interno) lee texto de stdin
+  qs-clipboard-capture --ingest-image (interno) lee una imagen PNG de stdin
+  qs-clipboard-capture --list         imprime el JSON del historial
+
+El historial vive en ~/.cache/quickshell/clipboard.json (más reciente primero)
+y las imágenes en ~/.cache/quickshell/clipboard-images/.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "quickshell"
+HISTORY = CACHE_DIR / "clipboard.json"
+IMG_DIR = CACHE_DIR / "clipboard-images"
+MAX_ENTRIES = 50
+MAX_TEXT = 100_000
+
+RUNNING = True
+
+
+def _stop(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def ensure_dirs():
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def read_history():
+    try:
+        data = json.loads(HISTORY.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def write_history(entries):
+    ensure_dirs()
+    tmp = HISTORY.with_suffix(f".json.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, HISTORY)
+
+
+def remove_orphan_images(entries):
+    keep = set()
+    for e in entries:
+        if isinstance(e, dict) and e.get("type") == "image" and e.get("path"):
+            keep.add(os.path.basename(str(e["path"])))
+    try:
+        for p in IMG_DIR.iterdir():
+            if p.is_file() and p.name not in keep:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def with_write_lock(fn):
+    ensure_dirs()
+    lock_path = CACHE_DIR / "clipboard-write.lock"
+    with open(lock_path, "w", encoding="ascii") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def add_entry(entry):
+    def _do():
+        entries = read_history()
+        # Evitar duplicados consecutivos (mismo texto / mismo hash de imagen)
+        if entries:
+            top = entries[0]
+            if entry.get("type") == "text" and top.get("type") == "text" and top.get("text") == entry.get("text"):
+                return
+            if entry.get("type") == "image" and top.get("type") == "image" and top.get("hash") == entry.get("hash"):
+                # Aun así, actualizar la ruta si el archivo ya no existe
+                if top.get("path") and os.path.exists(str(top.get("path"))):
+                    return
+        # Quitar duplicados antiguos del mismo contenido para moverlo arriba
+        if entry.get("type") == "text":
+            entries = [e for e in entries if not (e.get("type") == "text" and e.get("text") == entry.get("text"))]
+        elif entry.get("hash"):
+            entries = [e for e in entries if not (e.get("type") == "image" and e.get("hash") == entry.get("hash"))]
+        entries.insert(0, entry)
+        if len(entries) > MAX_ENTRIES:
+            for dropped in entries[MAX_ENTRIES:]:
+                if dropped.get("type") == "image" and dropped.get("path"):
+                    try:
+                        os.unlink(dropped["path"])
+                    except OSError:
+                        pass
+            entries = entries[:MAX_ENTRIES]
+        write_history(entries)
+
+    with_write_lock(_do)
+
+
+def ingest_text():
+    data = sys.stdin.buffer.read(MAX_TEXT + 1)
+    if not data:
+        return
+    text = data[:MAX_TEXT].decode("utf-8", errors="replace")
+    if text.strip() == "":
+        return
+    add_entry({
+        "type": "text",
+        "text": text,
+        "mime": "text/plain;charset=utf-8",
+        "ts": round(time.time(), 3),
+    })
+
+
+def ingest_image():
+    data = sys.stdin.buffer.read()
+    if not data:
+        return
+    digest = hashlib.sha1(data).hexdigest()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext, mime = "png", "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        ext, mime = "jpg", "image/jpeg"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        ext, mime = "webp", "image/webp"
+    else:
+        return
+    ensure_dirs()
+    ts = round(time.time(), 3)
+    name = f"{int(ts * 1000)}-{digest[:8]}.{ext}"
+    path = IMG_DIR / name
+    try:
+        path.write_bytes(data)
+    except OSError:
+        return
+    add_entry({
+        "type": "image",
+        "path": str(path),
+        "mime": mime,
+        "hash": digest,
+        "ts": ts,
+    })
+
+
+def clear_history():
+    def _do():
+        write_history([])
+        remove_orphan_images([])
+
+    with_write_lock(_do)
+
+
+def remove_entry(ts_text):
+    try:
+        target = float(ts_text)
+    except (TypeError, ValueError):
+        return
+
+    def _do():
+        entries = read_history()
+        removed = [e for e in entries if abs(float(e.get("ts", -1)) - target) < 0.001]
+        entries = [e for e in entries if e not in removed]
+        for e in removed:
+            if e.get("type") == "image" and e.get("path"):
+                try:
+                    os.unlink(e["path"])
+                except OSError:
+                    pass
+        write_history(entries)
+
+    with_write_lock(_do)
+
+
+def spawn_watcher(kind):
+    script = os.path.abspath(__file__)
+    cmd = ["wl-paste", "--type", kind, "--watch", sys.executable, script,
+           "--ingest-text" if kind == "text" else "--ingest-image"]
+    try:
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def daemon():
+    global RUNNING
+    ensure_dirs()
+    if not HISTORY.exists():
+        write_history([])
+
+    # Un único demonio por sesión.
+    lock_path = CACHE_DIR / "clipboard-daemon.lock"
+    lock_file = open(lock_path, "w", encoding="ascii")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+
+    if shutil.which("wl-paste") is None:
+        return 0
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    watchers = {}
+    try:
+        while RUNNING:
+            for kind in ("text", "image"):
+                proc = watchers.get(kind)
+                if proc is None or proc.poll() is not None:
+                    watchers[kind] = spawn_watcher(kind)
+            time.sleep(1.0)
+    finally:
+        for proc in watchers.values():
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        try:
+            lock_file.close()
+        except OSError:
+            pass
+    return 0
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--ingest-text":
+        ingest_text()
+    elif arg == "--ingest-image":
+        ingest_image()
+    elif arg == "--clear":
+        clear_history()
+    elif arg == "--remove":
+        if len(sys.argv) > 2:
+            remove_entry(sys.argv[2])
+    elif arg == "--list":
+        print(json.dumps(read_history(), ensure_ascii=False))
+    else:
+        return daemon()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

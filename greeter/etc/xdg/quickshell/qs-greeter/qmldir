@@ -1,0 +1,5 @@
+singleton Theme 1.0 Theme.qml
+singleton GreeterData 1.0 GreeterData.qml
+GreeterBackground 1.0 GreeterBackground.qml
+GreeterSurface 1.0 GreeterSurface.qml
+singleton I18n 1.0 I18n.qml

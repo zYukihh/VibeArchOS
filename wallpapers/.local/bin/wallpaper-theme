@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""wallpaper-theme: genera una paleta oscura a partir de un fondo y la aplica
+a todo el escritorio (shell Quickshell, Kitty, btop, Qt6CT, GTK 3/4, KDE,
+Fuzzel).
+
+Uso:
+  wallpaper-theme [--frame IMAGEN] [--quiet] [--no-notify] [--print]
+
+Sin --frame usa el fotograma activo del monitor palette_output que deja
+wallpaper-apply en ~/.cache/wallpapers/palette-<monitor>, o el más reciente
+de ~/.cache/wallpapers/palette-*.
+
+Salidas:
+  ~/.cache/wallpaper-theme/theme.json    paleta del shell (Theme.qml)
+  ~/.cache/wallpaper-theme/colors.json   paleta estilo pywal (Fuzzel, etc.)
+  ~/.config/kitty/themes/quickshell.conf
+  ~/.config/btop/themes/quickshell.theme  (+ color_theme en btop.conf)
+  ~/.config/qt6ct/colors/quickshell.conf  (+ qt6ct.conf)
+  ~/.config/gtk-3.0/quickshell.css        (+ gtk.css)
+  ~/.config/gtk-4.0/quickshell.css        (+ gtk.css)
+  ~/.local/share/color-schemes/quickshell.colors (+ ~/.config/kdeglobals)
+"""
+from __future__ import annotations
+
+import colorsys
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover
+    print("wallpaper-theme: hace falta Pillow (python3-pil)", file=sys.stderr)
+    sys.exit(127)
+
+HOME = Path(os.environ.get("HOME") or os.path.expanduser("~"))
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+THEME_CACHE = CACHE / "wallpaper-theme"
+WALL_CACHE = CACHE / "wallpapers"
+GREETER_DATA = Path(os.environ.get("QS_GREETER_DATA") or "/var/lib/qs-greeter")
+
+
+# --------------------------------------------------------------------------
+# Utilidades de color
+# --------------------------------------------------------------------------
+def clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+
+def hex_to_rgb(value):
+    v = str(value).strip().lstrip("#")
+    if len(v) == 8:
+        v = v[:6]
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def rgb_to_hex(rgb):
+    r, g, b = (int(round(clamp(c, 0, 255))) for c in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def hls_to_hex(h, l, s):
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, clamp(l), clamp(s))
+    return rgb_to_hex((r * 255, g * 255, b * 255))
+
+
+def hex_to_hls(value):
+    r, g, b = (c / 255.0 for c in hex_to_rgb(value))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    return h, l, s
+
+
+def mix(a, b, t):
+    """Mezcla lineal de dos colores hex (t=0 -> a, t=1 -> b)."""
+    ta, tb = hex_to_rgb(a), hex_to_rgb(b)
+    return rgb_to_hex(tuple(ta[i] + (tb[i] - ta[i]) * t for i in range(3)))
+
+
+def rgb_triplet(value):
+    r, g, b = hex_to_rgb(value)
+    return f"{r},{g},{b}"
+
+
+def luminance(value):
+    def lin(c):
+        c = c / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = hex_to_rgb(value)
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def contrast(a, b):
+    la, lb = luminance(a), luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def readable_fg(bg_hex, light="#ffffff", dark="#101010"):
+    return dark if contrast(bg_hex, light) < 4.5 else light
+
+
+def hue_dist(a, b):
+    d = abs(a - b) % 1.0
+    return min(d, 1.0 - d)
+
+
+# --------------------------------------------------------------------------
+# Extracción de paleta
+# --------------------------------------------------------------------------
+def load_image(path):
+    img = Image.open(path)
+    try:
+        img.seek(0)
+    except Exception:
+        pass
+    img = img.convert("RGB")
+    img.thumbnail((160, 160), Image.Resampling.LANCZOS)
+    return img
+
+
+def extract_swatches(img):
+    q = img.quantize(colors=12, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    pal = q.getpalette() or []
+    counts = sorted(q.getcolors(q.width * q.height) or [], reverse=True)
+    total = max(1, q.width * q.height)
+    out = []
+    for count, idx in counts:
+        r, g, b = pal[idx * 3:idx * 3 + 3]
+        h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        out.append({
+            "hex": rgb_to_hex((r, g, b)),
+            "h": h, "l": l, "s": s,
+            "w": count / total,
+        })
+    return out
+
+
+def pick_accent(swatches):
+    """Color más llamativo y suficientemente claro para usar como acento."""
+    best = None
+    best_score = -1.0
+    for sw in swatches:
+        if sw["s"] < 0.22 and sw["w"] < 0.05:
+            continue
+        lightness_fit = 1.0 - min(1.0, abs(sw["l"] - 0.58) * 1.8)
+        score = (sw["s"] ** 1.1) * lightness_fit * (0.35 + sw["w"] ** 0.35)
+        if sw["l"] < 0.16:
+            score *= 0.45
+        if score > best_score:
+            best_score = score
+            best = sw
+    if best is None or best["s"] < 0.25:
+        # Imagen casi gris: acento derivado del tono dominante.
+        dom = swatches[0] if swatches else {"h": 0.0}
+        return hls_to_hex(dom["h"], 0.70, 0.58)
+    h, l, s = best["h"], best["l"], best["s"]
+    # Normaliza a un acento legible sobre fondos oscuros.
+    l = max(0.58, min(0.72, l))
+    s = max(0.42, min(0.80, s))
+    return hls_to_hex(h, l, s)
+
+
+def pick_secondary(swatches, accent_hex):
+    ah, _, _ = hex_to_hls(accent_hex)
+    best = None
+    best_score = -1.0
+    for sw in swatches:
+        if sw["s"] < 0.18:
+            continue
+        d = hue_dist(sw["h"], ah)
+        if d < 0.10:
+            continue
+        score = sw["s"] * min(1.0, d * 2.2) * (0.4 + sw["w"] ** 0.3)
+        if score > best_score:
+            best_score = score
+            best = sw
+    if best is None:
+        return hls_to_hex(ah + 0.10, 0.70, 0.50)
+    l = max(0.64, min(0.76, best["l"]))
+    s = max(0.30, min(0.56, best["s"]))
+    return hls_to_hex(best["h"], l, s)
+
+
+def semantic_color(swatches, accent_h, target_h, spread, fallback_h, sat=0.58, light=0.72):
+    """Busca en la imagen un color cercano al tono objetivo; si no, lo deriva."""
+    candidates = []
+    for sw in swatches:
+        if sw["s"] < 0.2:
+            continue
+        d = hue_dist(sw["h"], target_h)
+        if d <= spread:
+            candidates.append((sw["s"] * (1.0 - d / max(spread, 1e-6)) * (0.5 + sw["w"] ** 0.3), sw))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        sw = candidates[0][1]
+        # Mezcla el tono hacia el acento del fondo un 15 % para cohesión.
+        h = sw["h"] if hue_dist(sw["h"], accent_h) < 0.25 else (sw["h"] * 0.85 + accent_h * 0.15)
+        return hls_to_hex(h, light, max(0.42, min(0.78, sw["s"])))
+    return hls_to_hex(fallback_h, light, sat)
+
+
+def ensure_contrast(fg_hex, bg_hex, target=4.5, lighter=True):
+    """Ajusta la luminosidad de fg_hex hasta alcanzar el contraste objetivo."""
+    h, l, s = hex_to_hls(fg_hex)
+    out = fg_hex
+    step = 0.022 if lighter else -0.022
+    for _ in range(40):
+        if contrast(out, bg_hex) >= target:
+            break
+        l = clamp(l + step, 0.035, 0.97)
+        out = hls_to_hex(h, l, s)
+    return out
+
+
+def build_palette(image_path):
+    img = load_image(image_path)
+    swatches = extract_swatches(img)
+    if not swatches:
+        swatches = [{"hex": "#808080", "h": 0.0, "l": 0.5, "s": 0.0, "w": 1.0}]
+
+    # Tono dominante ponderado por frecuencia (evita grises puros).
+    hx = hy = weight = 0.0
+    for sw in swatches:
+        w = sw["w"] * (0.25 + sw["s"])
+        hx += (sw["h"] % 1.0) * w
+        hy += sw["h"] * w
+        weight += w
+    dom_h = (hx / weight) % 1.0 if weight > 0 else swatches[0]["h"]
+
+    accent = pick_accent(swatches)
+    ah, al, asat = hex_to_hls(accent)
+    secondary = pick_secondary(swatches, accent)
+
+    # ------------------------------------------------------------------
+    # Escala tonal: superficies tintadas con el tono dominante, cada nivel
+    # con un ligero desplazamiento de tono para dar profundidad cromática.
+    # ------------------------------------------------------------------
+    bg_deep = hls_to_hex((dom_h - 0.012) % 1.0, 0.040, 0.26)
+    bg = hls_to_hex(dom_h, 0.064, 0.26)
+    surface = hls_to_hex((dom_h + 0.004) % 1.0, 0.090, 0.27)
+    surface_alt = hls_to_hex((dom_h + 0.008) % 1.0, 0.126, 0.28)
+    surface_high = hls_to_hex((dom_h + 0.012) % 1.0, 0.174, 0.29)
+    surface_top = hls_to_hex((dom_h + 0.016) % 1.0, 0.224, 0.28)
+    outline = hls_to_hex(dom_h, 0.40, 0.15)
+
+    # Texto: jerarquía de cuatro niveles con contraste garantizado.
+    fg = ensure_contrast(hls_to_hex(dom_h, 0.94, 0.09), bg, 11.0)
+    fg_dim = ensure_contrast(hls_to_hex(dom_h, 0.84, 0.10), bg, 7.0)
+    muted = ensure_contrast(hls_to_hex(dom_h, 0.66, 0.12), surface, 4.6)
+    faint = ensure_contrast(hls_to_hex((dom_h + 0.01) % 1.0, 0.46, 0.14), surface, 3.1)
+
+    # Acento: vivo pero legible; variantes hover/pressed y texto de contraste.
+    accent = ensure_contrast(accent, surface, 4.6)
+    ah, al, asat = hex_to_hls(accent)
+    accent_hover = hls_to_hex(ah, clamp(al + 0.075, 0, 0.86), clamp(asat + 0.03, 0, 0.92))
+    accent_pressed = hls_to_hex(ah, clamp(al - 0.075, 0.40, 0.9), clamp(asat + 0.04, 0, 0.94))
+    accent_soft_h = hls_to_hex(ah, clamp(al - 0.30, 0.20, 0.6), clamp(asat - 0.22, 0.12, 0.6))
+
+    dark_on_accent = hls_to_hex(ah, 0.085, clamp(asat * 0.65, 0.22, 0.55))
+    light_on_accent = hls_to_hex(ah, 0.975, 0.10)
+    if contrast(accent, dark_on_accent) >= contrast(accent, light_on_accent):
+        accent_fg = ensure_contrast(dark_on_accent, accent, 5.0, lighter=False)
+    else:
+        accent_fg = ensure_contrast(light_on_accent, accent, 5.0, lighter=True)
+
+    # Colores de apoyo: secundario (de la imagen), terciario (complementario).
+    secondary = ensure_contrast(secondary, bg, 4.0)
+    sh, sl, ss = hex_to_hls(secondary)
+    tertiary = hls_to_hex((ah + 0.50 + 0.10 * (sh - ah)) % 1.0, 0.66, 0.40)
+    tertiary = ensure_contrast(tertiary, bg, 3.8)
+
+    # Semánticos: armonizados con el fondo, saturación contenida.
+    success = ensure_contrast(
+        semantic_color(swatches, ah, 0.36, 0.12, 0.36, sat=0.44, light=0.71), bg, 4.6)
+    warning = ensure_contrast(
+        semantic_color(swatches, ah, 0.11, 0.08, 0.11, sat=0.60, light=0.77), bg, 5.0)
+    error = ensure_contrast(
+        semantic_color(swatches, ah, 0.98, 0.09, 0.985, sat=0.58, light=0.73), bg, 4.6)
+    info = ensure_contrast(
+        semantic_color(swatches, ah, 0.58, 0.10, 0.58, sat=0.46, light=0.75), bg, 4.6)
+
+    # Colores ANSI (terminal) armonizados con la paleta.
+    blue = hls_to_hex(0.60, 0.74, 0.48)
+    magenta = hls_to_hex((0.83 + 0.04 * (sh - 0.83)) % 1.0, 0.74, 0.46)
+    cyan = hls_to_hex(0.50, 0.72, 0.44)
+    ansi = {
+        "color0": surface_alt,
+        "color1": error,
+        "color2": success,
+        "color3": warning,
+        "color4": blue,
+        "color5": magenta,
+        "color6": cyan,
+        "color7": mix(fg, surface, 0.12),
+        "color8": outline,
+        "color9": hls_to_hex(*_hl(error, +0.09, 0.0)),
+        "color10": hls_to_hex(*_hl(success, +0.09, 0.0)),
+        "color11": hls_to_hex(*_hl(warning, +0.08, 0.0)),
+        "color12": hls_to_hex(0.60, 0.84, 0.58),
+        "color13": hls_to_hex(0.83, 0.84, 0.56),
+        "color14": hls_to_hex(0.50, 0.82, 0.54),
+        "color15": fg,
+    }
+
+    theme = {
+        "bgDeep": bg_deep,
+        "bg": bg,
+        "surface": surface,
+        "surfaceAlt": surface_alt,
+        "surfaceHigh": surface_high,
+        "surfaceTop": surface_top,
+        "fg": fg,
+        "fgDim": fg_dim,
+        "muted": muted,
+        "faint": faint,
+        "accent": accent,
+        "accentHover": accent_hover,
+        "accentPressed": accent_pressed,
+        "accentSoft": accent_soft_h,
+        "accentFg": accent_fg,
+        "secondary": secondary,
+        "tertiary": tertiary,
+        "success": success,
+        "warning": warning,
+        "error": error,
+        "info": info,
+        "outline": outline,
+    }
+    extra = {
+        "accent_bright": hls_to_hex(ah, min(0.88, al + 0.10), min(0.9, asat + 0.04)),
+        "selection": surface_high,
+        "error_fg": readable_fg(error, "#1a0a0c", "#120406"),
+        "success_fg": readable_fg(success, "#0c1a0c", "#081208"),
+        "warning_fg": readable_fg(warning, "#1f1707", "#140f05"),
+        "ansi": ansi,
+        "source": str(image_path),
+    }
+    return theme, extra
+
+
+def _hl(hex_color, dl, ds):
+    h, l, s = hex_to_hls(hex_color)
+    return h, clamp(l + dl, 0, 0.92), clamp(s + ds, 0, 1)
+
+
+# --------------------------------------------------------------------------
+# Escritura de archivos
+# --------------------------------------------------------------------------
+def write_text(path: Path, text: str):
+    # Si el destino es un enlace simbólico de los dotfiles, escribe en el
+    # archivo real para no romper el enlace con Stow.
+    if path.is_symlink():
+        try:
+            path = path.resolve()
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_if_changed(path: Path, text: str) -> bool:
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    write_text(path, text)
+    return True
+
+
+def sync_greeter_theme(theme_json: str):
+    """Copia la paleta al directorio del greeter si está instalado y es escribible."""
+    try:
+        if not GREETER_DATA.is_dir():
+            return
+        target = GREETER_DATA / "theme.json"
+        try:
+            if target.read_text(encoding="utf-8") == theme_json:
+                return
+        except OSError:
+            pass
+        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
+        tmp.write_text(theme_json, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def render_colors_json(theme, extra):
+    data = {
+        "special": {
+            "background": theme["bg"],
+            "foreground": theme["fg"],
+            "cursor": theme["accent"],
+            "background_alt": theme["surfaceAlt"],
+            "foreground_alt": theme["muted"],
+            "selection": extra["selection"],
+        },
+        "colors": extra["ansi"],
+        "accent": theme["accent"],
+        "accent_bright": extra["accent_bright"],
+        "accent_fg": theme["accentFg"],
+        "secondary": theme["secondary"],
+        "tertiary": theme.get("tertiary", theme["secondary"]),
+        "accent_hover": theme.get("accentHover", theme["accent"]),
+        "accent_pressed": theme.get("accentPressed", theme["accent"]),
+        "accent_soft": theme.get("accentSoft", theme["accent"]),
+        "bg_deep": theme.get("bgDeep", theme["bg"]),
+        "surface_top": theme.get("surfaceTop", theme["surfaceHigh"]),
+        "fg_dim": theme.get("fgDim", theme["fg"]),
+        "faint": theme.get("faint", theme["muted"]),
+        "success": theme["success"],
+        "warning": theme["warning"],
+        "error": theme["error"],
+        "info": theme["info"],
+        "outline": theme["outline"],
+        "muted": theme["muted"],
+        "surface": theme["surface"],
+        "surfaceAlt": theme["surfaceAlt"],
+        "surfaceHigh": theme["surfaceHigh"],
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def kitty_conf(t, e):
+    a = e["ansi"]
+    sel_bg = t["surfaceHigh"]
+    lines = [
+        "# Generado por wallpaper-theme a partir del fondo activo.",
+        *(f"{k} {v}" for k, v in a.items()),
+        "",
+        f"cursor                {t['accent']}",
+        f"cursor_text_color     {t['accentFg']}",
+        f"background            {t['bg']}",
+        f"foreground            {t['fg']}",
+        f"selection_foreground  {t['fg']}",
+        f"selection_background  {sel_bg}",
+        f"active_border_color   {t['accent']}",
+        f"inactive_border_color {t['surfaceHigh']}",
+        f"url_color             {t['accent']}",
+        "",
+        f"active_tab_foreground   {t['accentFg']}",
+        f"active_tab_background   {t['accent']}",
+        f"inactive_tab_foreground {t['muted']}",
+        f"inactive_tab_background {t['surfaceAlt']}",
+        f"cursor_trail_color      {t['muted']}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def btop_theme(t, e):
+    misc = mix(t["accent"], t["fg"], 0.45)
+    selected_bg = mix(t["surfaceAlt"], t["accent"], 0.16)
+    keys = [
+        ("main_bg", t["bg"]),
+        ("main_fg", t["fg"]),
+        ("title", t["accent"]),
+        ("hi_fg", t["warning"]),
+        ("selected_bg", selected_bg),
+        ("selected_fg", t["fg"]),
+        ("inactive_fg", t["muted"]),
+        ("proc_misc", misc),
+        ("cpu_box", t["outline"]),
+        ("mem_box", t["outline"]),
+        ("net_box", t["outline"]),
+        ("proc_box", t["outline"]),
+        ("div_line", t["outline"]),
+    ]
+    for prefix in ("temp", "cpu", "free", "cached", "available", "used", "download", "upload"):
+        keys.extend([
+            (f"{prefix}_start", t["accent"]),
+            (f"{prefix}_mid", misc),
+            (f"{prefix}_end", t["warning"]),
+        ])
+    lines = ["# btop theme generado por wallpaper-theme", ""]
+    lines.extend(f'theme[{k}]="{v}"' for k, v in keys)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def qt6ct_colors(t, e):
+    def triplet_list(colors):
+        return ", ".join(colors)
+
+    active = [
+        t["fg"],            # windowText
+        t["surfaceAlt"],    # button
+        t["muted"],         # light
+        t["surfaceHigh"],   # midlight
+        t["bg"],            # dark
+        t["surface"],       # mid
+        t["fg"],            # text
+        t["fg"],            # brightText
+        t["fg"],            # buttonText
+        t["bg"],            # base
+        t["surface"],       # window
+        "#000000",          # shadow
+        t["accent"],        # highlight
+        t["accentFg"],      # highlightedText
+        t["accent"],        # link
+        t["secondary"],     # linkVisited
+        t["surface"],       # alternateBase
+        t["bg"],            # NO_IDEA
+        t["surface"],       # toolTipBase
+        t["fg"],            # toolTipText
+        t["muted"],         # placeholderText
+        t["accent"],        # accent
+    ]
+    disabled = []
+    for i, c in enumerate(active):
+        if i in (9, 10, 16, 17):
+            disabled.append(c)
+        else:
+            disabled.append(mix(c, t["surface"], 0.5))
+    inactive = list(active)
+
+    def block(values):
+        return ", ".join(values)
+
+    return "\n".join([
+        "[ColorScheme]",
+        "# Generado por wallpaper-theme",
+        f"active_colors={block(active)}",
+        f"disabled_colors={block(disabled)}",
+        f"inactive_colors={block(inactive)}",
+        "",
+    ])
+
+
+def gtk_css(t, e, version):
+    err_fg = e["error_fg"]
+    lines = [
+        "/*",
+        f"* GTK Colors (GTK{version})",
+        "* Generado por wallpaper-theme a partir del fondo activo",
+        "*/",
+        "",
+        f"@define-color accent_color {t['accent']};",
+        f"@define-color accent_bg_color {t['accent']};",
+        f"@define-color accent_fg_color {t['accentFg']};",
+        "",
+        f"@define-color destructive_bg_color {t['error']};",
+        f"@define-color destructive_fg_color {err_fg};",
+        "",
+        f"@define-color error_bg_color {t['error']};",
+        f"@define-color error_fg_color {err_fg};",
+        "",
+        f"@define-color window_bg_color {t['bg']};",
+        f"@define-color window_fg_color {t['fg']};",
+        "",
+        f"@define-color view_bg_color {t['bg']};",
+        f"@define-color view_fg_color {t['fg']};",
+        "",
+        f"@define-color headerbar_bg_color {t['surfaceAlt']};",
+        f"@define-color headerbar_fg_color {t['fg']};",
+        "@define-color headerbar_backdrop_color @window_bg_color;",
+        "",
+        f"@define-color popover_bg_color {t['surfaceAlt']};",
+        f"@define-color popover_fg_color {t['fg']};",
+        "",
+        f"@define-color card_bg_color {t['surfaceAlt']};",
+        f"@define-color card_fg_color {t['fg']};",
+        "",
+        f"@define-color dialog_bg_color {t['surface']};",
+        f"@define-color dialog_fg_color {t['fg']};",
+        "",
+        f"@define-color overview_bg_color {t['surfaceAlt']};",
+        f"@define-color overview_fg_color {t['fg']};",
+        "",
+        f"@define-color sidebar_bg_color {t['surfaceAlt']};",
+        f"@define-color sidebar_fg_color {t['fg']};",
+        "@define-color sidebar_backdrop_color @window_bg_color;",
+        "@define-color sidebar_border_color @window_bg_color;",
+        "",
+        f"@define-color secondary_sidebar_bg_color {t['surface']};",
+        f"@define-color secondary_sidebar_fg_color {t['fg']};",
+        "",
+        "/* Focused selection states */",
+        "@define-color theme_selected_bg_color @accent_bg_color;",
+        "@define-color theme_selected_fg_color @accent_fg_color;",
+        "",
+        "/* Backdrop/unfocused states */",
+        "@define-color theme_unfocused_fg_color @window_fg_color;",
+        "@define-color theme_unfocused_text_color @view_fg_color;",
+        "@define-color theme_unfocused_bg_color @window_bg_color;",
+        "@define-color theme_unfocused_base_color @window_bg_color;",
+        "@define-color theme_unfocused_selected_bg_color @accent_bg_color;",
+        "@define-color theme_unfocused_selected_fg_color @accent_fg_color;",
+    ]
+    if version == 4:
+        warning_bg = mix(t["warning"], t["bg"], 0.72)
+        warning_fg = mix(t["warning"], "#ffffff", 0.72)
+        success_bg = mix(t["success"], t["surface"], 0.70)
+        success_fg = mix(t["success"], "#ffffff", 0.78)
+        shades = [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]
+        lines.extend([
+            "",
+            ":root {",
+            f"    --accent-color: {t['accent']};",
+            f"    --accent-bg-color: {t['accent']};",
+            f"    --accent-fg-color: {t['accentFg']};",
+            "",
+            f"    --destructive-bg-color: {t['error']};",
+            f"    --destructive-fg-color: {err_fg};",
+            "",
+            f"    --error-bg-color: {t['error']};",
+            f"    --error-fg-color: {err_fg};",
+            f"    --error-color: {t['error']};",
+            "",
+            f"    --window-bg-color: {t['bg']};",
+            f"    --window-fg-color: {t['fg']};",
+            "",
+            f"    --view-bg-color: {t['bg']};",
+            f"    --view-fg-color: {t['fg']};",
+            "",
+            f"    --headerbar-bg-color: {t['surfaceAlt']};",
+            f"    --headerbar-fg-color: {t['fg']};",
+            "    --headerbar-backdrop-color: @window_bg_color;",
+            "",
+            f"    --popover-bg-color: {t['surfaceAlt']};",
+            f"    --popover-fg-color: {t['fg']};",
+            "",
+            f"    --card-bg-color: {t['surfaceAlt']};",
+            f"    --card-fg-color: {t['fg']};",
+            "",
+            f"    --dialog-bg-color: {t['surface']};",
+            f"    --dialog-fg-color: {t['fg']};",
+            "",
+            f"    --overview-bg-color: {t['surfaceAlt']};",
+            f"    --overview-fg-color: {t['fg']};",
+            "",
+            f"    --sidebar-bg-color: {t['surfaceAlt']};",
+            f"    --sidebar-fg-color: {t['fg']};",
+            "    --sidebar-backdrop-color: @window_bg_color;",
+            "    --sidebar-border-color: @window_bg_color;",
+            "",
+            f"    --warning-bg-color: {warning_bg};",
+            f"    --warning-fg-color: {warning_fg};",
+            f"    --warning-color: {t['warning']};",
+            "",
+            f"    --success-color: {t['success']};",
+            f"    --success-bg-color: {success_bg};",
+            f"    --success-fg-color: {success_fg};",
+            "",
+            "    --shade-color: rgba(0, 0, 0, 0.36);",
+            "}",
+        ])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def kde_scheme(t, e):
+    err_fg = e["error_fg"]
+    surface_alt_rgb = rgb_triplet(t["surfaceAlt"])
+    surface_rgb = rgb_triplet(t["surface"])
+    bg_rgb = rgb_triplet(t["bg"])
+    button_rgb = rgb_triplet(t["surfaceHigh"])
+    accent_rgb = rgb_triplet(t["accent"])
+    accent_dim = mix(t["accent"], t["bg"], 0.62)
+    accent_dim_rgb = rgb_triplet(accent_dim)
+    fg_rgb = rgb_triplet(t["fg"])
+    muted_rgb = rgb_triplet(t["muted"])
+    accent_fg_rgb = rgb_triplet(t["accentFg"])
+    err_rgb = rgb_triplet(t["error"])
+    warn_rgb = rgb_triplet(t["warning"])
+    ok_rgb = rgb_triplet(t["success"])
+    sec_rgb = rgb_triplet(t["secondary"])
+    outline_rgb = rgb_triplet(t["outline"])
+
+    def fg_block(normal=fg_rgb, active=accent_rgb, inactive=muted_rgb, link=accent_rgb,
+                 visited=sec_rgb, negative=err_rgb, neutral=warn_rgb, positive=ok_rgb):
+        return "\n".join([
+            f"ForegroundActive={active}",
+            f"ForegroundInactive={inactive}",
+            f"ForegroundLink={link}",
+            f"ForegroundNegative={negative}",
+            f"ForegroundNeutral={neutral}",
+            f"ForegroundNormal={normal}",
+            f"ForegroundPositive={positive}",
+            f"ForegroundVisited={visited}",
+        ])
+
+    def section(name, bg_norm, bg_alt, normal_fg=fg_rgb, active=accent_rgb,
+                inactive=muted_rgb, link=accent_rgb, visited=sec_rgb):
+        return "\n".join([
+            f"[{name}]",
+            f"BackgroundAlternate={bg_alt}",
+            f"BackgroundNormal={bg_norm}",
+            f"DecorationFocus={accent_rgb}",
+            f"DecorationHover={accent_rgb}",
+            fg_block(normal_fg, active, inactive, link, visited),
+            "",
+        ])
+
+    parts = [
+        "[KDE]",
+        "contrast=4",
+        "",
+        "[General]",
+        "ColorScheme=quickshell",
+        "Name=quickshell",
+        "",
+        "[ColorEffects:Disabled]",
+        f"Color={bg_rgb}",
+        "ColorAmount=0",
+        "ColorEffect=0",
+        "ContrastAmount=0.65",
+        "ContrastEffect=1",
+        "IntensityAmount=0.1",
+        "IntensityEffect=2",
+        "",
+        "[ColorEffects:Inactive]",
+        "ChangeSelectionColor=true",
+        f"Color={surface_alt_rgb}",
+        "ColorAmount=0.025",
+        "ColorEffect=2",
+        "ContrastAmount=0.1",
+        "ContrastEffect=2",
+        "Enable=false",
+        "IntensityAmount=0",
+        "IntensityEffect=0",
+        "",
+        section("Colors:Button", button_rgb, surface_rgb),
+        section("Colors:Complementary", surface_rgb, bg_rgb, normal_fg=fg_rgb),
+        section("Colors:Header", surface_alt_rgb, bg_rgb),
+        section("Colors:Header][Inactive", surface_alt_rgb, bg_rgb),
+        section("Colors:Selection", accent_rgb, accent_dim_rgb, normal_fg=accent_fg_rgb,
+                active=accent_dim_rgb, inactive=accent_fg_rgb, link=accent_fg_rgb,
+                visited=accent_fg_rgb),
+        section("Colors:Tooltip", surface_alt_rgb, surface_rgb),
+        section("Colors:View", bg_rgb, surface_rgb),
+        section("Colors:Window", surface_alt_rgb, accent_dim_rgb),
+        "\n".join([
+            "[WM]",
+            f"activeBackground={accent_dim_rgb}",
+            f"activeBlend={fg_rgb}",
+            f"activeForeground={fg_rgb}",
+            f"inactiveBackground={surface_rgb}",
+            f"inactiveBlend={muted_rgb}",
+            f"inactiveForeground={muted_rgb}",
+            "",
+        ]),
+    ]
+    return "\n".join(parts)
+
+
+def patch_ini_sections(path: Path, updates: dict[str, dict[str, str | None]], remove_keys: dict[str, set[str]] | None = None):
+    """Actualiza secciones de un archivo INI conservando el resto.
+
+    updates[seccion][clave] = valor (None elimina la clave).
+    Las secciones que no existen se añaden al final.
+    """
+    remove_keys = remove_keys or {}
+    existing = ""
+    if path.exists():
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError:
+            existing = ""
+
+    # Separa en secciones: [(nombre, [lineas])]; nombre None = preámbulo.
+    sections: list[tuple[str | None, list[str]]] = []
+    current_name: str | None = None
+    current_lines: list[str] = []
+    for line in existing.splitlines():
+        m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+        if m:
+            sections.append((current_name, current_lines))
+            current_name = m.group(1)
+            current_lines = []
+        else:
+            current_lines.append(line)
+    sections.append((current_name, current_lines))
+
+    seen = set()
+    out_parts: list[str] = []
+    for name, lines in sections:
+        if name is None:
+            if lines:
+                out_parts.extend(lines)
+            continue
+        if name not in updates:
+            if lines:
+                out_parts.append(f"[{name}]")
+                out_parts.extend(lines)
+            continue
+        seen.add(name)
+        wanted = updates[name]
+        remove = remove_keys.get(name, set())
+        body = []
+        written = set()
+        for line in lines:
+            m = re.match(r"^\s*([^=;#\s][^=]*?)\s*=", line)
+            if m and (m.group(1) in wanted or m.group(1) in remove):
+                key = m.group(1)
+                if key in wanted and wanted[key] is not None:
+                    body.append(f"{key}={wanted[key]}")
+                written.add(key)
+                continue
+            if m and m.group(1) in written:
+                continue
+            body.append(line)
+        for key, val in wanted.items():
+            if key not in written and val is not None:
+                body.append(f"{key}={val}")
+        # Quita líneas vacías duplicadas al final y deja una.
+        while body and body[-1].strip() == "":
+            body.pop()
+        out_parts.append(f"[{name}]")
+        out_parts.extend(body)
+        out_parts.append("")
+
+    for name, wanted in updates.items():
+        if name in seen:
+            continue
+        out_parts.append(f"[{name}]")
+        for key, val in wanted.items():
+            if val is not None:
+                out_parts.append(f"{key}={val}")
+        out_parts.append("")
+
+    text = "\n".join(out_parts).rstrip() + "\n"
+    write_if_changed(path, text)
+
+
+def update_btop_conf(t):
+    conf = CONFIG / "btop" / "btop.conf"
+    if conf.exists():
+        try:
+            text = conf.read_text(encoding="utf-8")
+            if 'color_theme = "quickshell"' not in text:
+                text = re.sub(r'(?m)^color_theme\s*=\s*".*"$', 'color_theme = "quickshell"', text, count=1)
+                write_text(conf, text)
+        except OSError:
+            pass
+
+
+def update_qt6ct_conf():
+    conf = CONFIG / "qt6ct" / "qt6ct.conf"
+    if conf.exists():
+        patch_ini_sections(conf, {
+            "Appearance": {
+                "color_scheme_path": "~/.config/qt6ct/colors/quickshell.conf",
+                "custom_palette": "true",
+            }
+        })
+
+
+def update_kdeglobals(t, e):
+    path = CONFIG / "kdeglobals"
+    err_rgb = rgb_triplet(t["error"])
+    warn_rgb = rgb_triplet(t["warning"])
+    ok_rgb = rgb_triplet(t["success"])
+    accent_rgb = rgb_triplet(t["accent"])
+    accent_fg_rgb = rgb_triplet(t["accentFg"])
+    accent_dim_rgb = rgb_triplet(mix(t["accent"], t["bg"], 0.62))
+    fg_rgb = rgb_triplet(t["fg"])
+    muted_rgb = rgb_triplet(t["muted"])
+    bg_rgb = rgb_triplet(t["bg"])
+    surface_rgb = rgb_triplet(t["surface"])
+    surface_alt_rgb = rgb_triplet(t["surfaceAlt"])
+    button_rgb = rgb_triplet(t["surfaceHigh"])
+    sec_rgb = rgb_triplet(t["secondary"])
+
+    def fg_block(normal=fg_rgb, active=accent_rgb, inactive=muted_rgb, link=accent_rgb,
+                 visited=sec_rgb):
+        return {
+            "ForegroundActive": active,
+            "ForegroundInactive": inactive,
+            "ForegroundLink": link,
+            "ForegroundNegative": err_rgb,
+            "ForegroundNeutral": warn_rgb,
+            "ForegroundNormal": normal,
+            "ForegroundPositive": ok_rgb,
+            "ForegroundVisited": visited,
+            "DecorationFocus": accent_rgb,
+            "DecorationHover": accent_rgb,
+        }
+
+    def sec(normal_bg, alt_bg, **fg_kw):
+        d = {"BackgroundNormal": normal_bg, "BackgroundAlternate": alt_bg}
+        d.update(fg_block(**fg_kw))
+        return d
+
+    updates = {
+        "Colors:Button": sec(button_rgb, surface_rgb),
+        "Colors:Complementary": sec(surface_rgb, bg_rgb),
+        "Colors:Header": sec(surface_alt_rgb, bg_rgb),
+        "Colors:Header][Inactive": sec(surface_alt_rgb, bg_rgb),
+        "Colors:Selection": sec(accent_rgb, accent_dim_rgb, normal=accent_fg_rgb,
+                                active=accent_dim_rgb, inactive=accent_fg_rgb,
+                                link=accent_fg_rgb, visited=accent_fg_rgb),
+        "Colors:Tooltip": sec(surface_alt_rgb, surface_rgb),
+        "Colors:View": sec(bg_rgb, surface_rgb),
+        "Colors:Window": sec(surface_alt_rgb, accent_dim_rgb),
+        "Colors:Window][Inactive": sec(surface_alt_rgb, accent_dim_rgb),
+        "WM": {
+            "activeBackground": accent_dim_rgb,
+            "activeBlend": fg_rgb,
+            "activeForeground": fg_rgb,
+            "inactiveBackground": surface_rgb,
+            "inactiveBlend": muted_rgb,
+            "inactiveForeground": muted_rgb,
+        },
+        "General": {
+            "ColorScheme": "quickshell",
+            "Name": "quickshell",
+        },
+        "ColorEffects:Disabled": {
+            "Color": bg_rgb,
+            "ColorAmount": "0",
+            "ColorEffect": "0",
+            "ContrastAmount": "0.65",
+            "ContrastEffect": "1",
+            "IntensityAmount": "0.1",
+            "IntensityEffect": "2",
+        },
+        "ColorEffects:Inactive": {
+            "Color": surface_alt_rgb,
+            "ColorAmount": "0.025",
+            "ColorEffect": "2",
+            "ContrastAmount": "0.1",
+            "ContrastEffect": "2",
+            "Enable": "false",
+            "IntensityAmount": "0",
+            "IntensityEffect": "0",
+        },
+    }
+    patch_ini_sections(path, updates, remove_keys={"General": {"ColorSchemeHash"}})
+
+
+def update_gtk(version, t, e):
+    gtk_dir = CONFIG / f"gtk-{version}.0"
+    css = gtk_css(t, e, version)
+    write_if_changed(gtk_dir / "quickshell.css", css)
+    gtk_css_path = gtk_dir / "gtk.css"
+    import_line = '@import url("quickshell.css");\n'
+    if gtk_css_path.is_symlink():
+        # No romper enlaces de dotfiles: escribir en el destino real.
+        target = gtk_css_path.resolve()
+        write_if_changed(target, import_line)
+    else:
+        write_if_changed(gtk_css_path, import_line)
+
+
+def sync_fuzzel(colors_json: Path):
+    for candidate in (
+        HOME / ".local/bin/fuzzel-theme-sync",
+        HOME / ".config/fuzzel/fuzzel-theme-sync",
+    ):
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            try:
+                subprocess.run([str(candidate), str(colors_json)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
+            return
+
+
+def reload_kitty():
+    if shutil.which("pkill"):
+        subprocess.run(["pkill", "-USR1", "-x", "kitty"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+
+def notify(title, body):
+    if not shutil.which("notify-send"):
+        return
+    env = dict(os.environ)
+    if "DBUS_SESSION_BUS_ADDRESS" not in env:
+        bus = CACHE / "quickshell" / "dbus"
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = bus.read_text(encoding="utf-8").strip()
+    try:
+        subprocess.run(["notify-send", "-a", "Tema", title, body], env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    except Exception:
+        pass
+
+
+def resolve_source(explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    # Último recurso de wallpaper-apply: palette-<monitor>
+    candidates = []
+    wallpapers_conf = CONFIG / "wallpapers" / "wallpapers.conf"
+    palette_output = ""
+    if wallpapers_conf.exists():
+        for line in wallpapers_conf.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.split("#", 1)[0]
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip() == "palette_output":
+                    palette_output = v.strip()
+    runtime_wall = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "wallpapers"
+    for base in (runtime_wall, WALL_CACHE):
+        if palette_output:
+            p = base / f"palette-{palette_output}"
+            if p.is_file():
+                candidates.append(p)
+        candidates.extend(Path(p) for p in glob.glob(str(base / "palette-*")))
+    # Solo rutas que apunten a un archivo existente (el fichero palette-* contiene la ruta).
+    resolved = []
+    for c in candidates:
+        if not c.is_file():
+            continue
+        try:
+            target = Path(c.read_text(encoding="utf-8").strip()).expanduser()
+        except OSError:
+            continue
+        if target.is_file():
+            resolved.append((c.stat().st_mtime, target))
+    if resolved:
+        resolved.sort(key=lambda item: item[0], reverse=True)
+        return resolved[0][1]
+    # Último recurso: el fotograma más reciente de la caché.
+    frames = sorted((WALL_CACHE / "frames").glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return frames[0] if frames else None
+
+
+def main():
+    args = sys.argv[1:]
+    frame = None
+    quiet = False
+    no_notify = False
+    print_only = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--frame", "-f"):
+            if i + 1 >= len(args):
+                print("wallpaper-theme: --frame requiere una ruta", file=sys.stderr)
+                return 2
+            frame = args[i + 1]
+            i += 2
+        elif a in ("--quiet", "-q"):
+            quiet = True
+            i += 1
+        elif a == "--no-notify":
+            no_notify = True
+            i += 1
+        elif a == "--print":
+            print_only = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif not a.startswith("-") and frame is None:
+            frame = a
+            i += 1
+        else:
+            print(f"wallpaper-theme: opción desconocida: {a}", file=sys.stderr)
+            return 2
+
+    source = resolve_source(frame)
+    if source is None:
+        print("wallpaper-theme: no se encontró ninguna imagen (usa --frame)", file=sys.stderr)
+        return 1
+
+    try:
+        theme, extra = build_palette(str(source))
+    except Exception as exc:  # noqa: BLE001
+        print(f"wallpaper-theme: no se pudo analizar {source}: {exc}", file=sys.stderr)
+        return 1
+
+    if print_only:
+        print(json.dumps(theme, indent=2, ensure_ascii=False))
+        return 0
+
+    theme_json = json.dumps(theme, indent=2, ensure_ascii=False) + "\n"
+    colors_json = render_colors_json(theme, extra)
+    THEME_CACHE.mkdir(parents=True, exist_ok=True)
+    write_if_changed(THEME_CACHE / "theme.json", theme_json)
+    write_if_changed(THEME_CACHE / "colors.json", colors_json)
+    sync_greeter_theme(theme_json)
+
+    write_if_changed(CONFIG / "kitty" / "themes" / "quickshell.conf", kitty_conf(theme, extra))
+    write_if_changed(CONFIG / "btop" / "themes" / "quickshell.theme", btop_theme(theme, extra))
+    update_btop_conf(theme)
+    write_if_changed(CONFIG / "qt6ct" / "colors" / "quickshell.conf", qt6ct_colors(theme, extra))
+    update_qt6ct_conf()
+    update_gtk(3, theme, extra)
+    update_gtk(4, theme, extra)
+    write_if_changed(DATA / "color-schemes" / "quickshell.colors", kde_scheme(theme, extra))
+    update_kdeglobals(theme, extra)
+    sync_fuzzel(THEME_CACHE / "colors.json")
+    reload_kitty()
+
+    if not quiet:
+        print(f"wallpaper-theme: paleta de {source.name} aplicada (acento {theme['accent']}, fondo {theme['bg']})")
+    if not quiet and not no_notify:
+        notify("Tema actualizado", f"Paleta generada desde {source.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

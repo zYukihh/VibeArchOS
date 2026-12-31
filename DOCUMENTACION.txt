@@ -1,0 +1,697 @@
+# Hyprland + shell propio en Quickshell — dotfiles
+
+> Configuración personal de **Hyprland** (Lua) con un **shell propio escrito en Quickshell**
+> (barra flotante de cristal, paneles, notificaciones, OSD, bloqueo de sesión, portapapeles,
+> notas, selector de fondos, agente polkit y temas dinámicos). **Kitty** como terminal por
+> defecto, **Helium** como navegador, **Fuzzel** como lanzador y fondos animados/imágenes
+> por monitor con `mpvpaper`.
+>
+> Sustituye por completo a Noctalia y ArchEclipse: no queda ninguna llamada a `noctalia`
+> ni configs de ArchEclipse en el escritorio. Incluye un **greeter gráfico propio para
+> greetd** (`qs-greeter`, en `greeter/`) con la misma estética del shell, y conserva los
+> atajos de ArchEclipse (mismas teclas, acciones equivalentes en el shell nuevo).
+
+---
+
+## Capturas
+
+| Escritorio (DP-1) | Fuzzel (`Super`) |
+| --- | --- |
+| ![Escritorio](screenshots/desktop.png) | ![Fuzzel](screenshots/fuzzel.png) |
+
+| Monitor vertical (HDMI-A-1) | Centro de control (`Super + R`) |
+| --- | --- |
+| ![Monitor vertical](screenshots/desktop-vertical.png) | ![Centro de control](screenshots/centro-control.png) |
+
+| Monitor del sistema (`Super + Shift + M`) | Greeter propio (`qs-greeter`) |
+| --- | --- |
+| ![Monitor del sistema](screenshots/monitor-sistema.png) | ![Greeter](screenshots/greeter.png) |
+
+---
+
+## Características
+
+- **Identidad visual propia (Nocturne)**: geometría contenida (tarjetas 12 px, controles 7 px,
+  chips 5 px), bordes *hairline* de 1 px, superficies tonales casi opacas con degradados
+  verticales muy suaves, acento plano usado con moderación, jerarquía tipográfica
+  (`Adwaita Sans` + etiquetas `JetBrainsMono Nerd Font` en mayúsculas con *tracking*) y
+  animaciones discretas (110–240 ms, `OutCubic`). Sin esquinas redondeadas en exceso ni
+  degradados llamativos.
+- **Tematización dinámica inteligente**: `wallpaper-theme` construye una paleta completa
+  (fondo profundo, cuatro niveles de superficie, cuatro niveles de texto, acento con
+  hover/pressed/soft, secundario, terciario y colores semánticos) a partir del wallpaper,
+  garantizando contraste y variando el tono entre superficies. `Theme.qml` observa
+  `~/.cache/wallpaper-theme/theme.json` y **recarga toda la interfaz en caliente** al cambiar
+  el fondo, sin reiniciar el escritorio; Fuzzel, Kitty, btop, Qt6CT, GTK, KDE y el greeter se
+  regeneran en la misma pasada.
+- **Shell Quickshell 100 % propio** (sin Noctalia ni ArchEclipse): QML modular con servicios
+  singleton, componentes reutilizables y selectores propios.
+- **Bilingüe (español / inglés) automático**: el singleton `I18n.qml` detecta el idioma desde
+  `LC_ALL`/`LC_MESSAGES`/`LANG`, `Qt.locale()` y `/etc/locale.conf`; si el sistema está en
+  español muestra español y en cualquier otro caso inglés. Traduce todos los textos del shell
+  (barra, 11 paneles, OSD, toasts, bloqueo, polkit), del greeter, el placeholder de Fuzzel y
+  las notificaciones de capturas/grabación/color; fechas, meses y saludos usan el idioma activo.
+- **Barra flotante de tres islas** de superficie tonal con borde *hairline* (altura 38 px, radio 11 px):
+  - **Izquierda**: lanzador Fuzzel con orbe degradado, reloj + fecha (abre el calendario) y
+    chip de sistema en vivo (temperatura, CPU, RAM con micro-barra de actividad; abre el
+    monitor del sistema).
+  - **Centro**: workspaces 1–10 con píldora animada, indicador de ocupados y título de la
+    ventana activa.
+  - **Derecha**: mini reproductor MPRIS con ecualizador animado, bandeja de sistema,
+    indicador de red, volumen (clic derecho silencia, rueda ajusta), notificaciones con badge
+    animado (clic derecho alterna No molestar) y botón de sesión.
+- **11 paneles** con tarjeta tonal casi opaca, borde *hairline*, cabecera y espaciados
+  consistentes y `Esc` para cerrar, sobre el escritorio **normal** detrás (sin atenuar ni
+  desenfocar): centro de control, monitor del sistema (en vivo), reproductor, calendario,
+  portapapeles, notificaciones, sesión, ajustes, selector de ventanas, fondos y notas.
+- **Monitor del sistema** nuevo: CPU, RAM y temperatura con tarjetas, gráficas *sparkline*
+  de los últimos ~70 s y pie con carga, swap, procesos y núcleos.
+- **Notificaciones**: servidor propio, historial, No molestar y toasts de 372 px con rail de
+  acento de 2 px, icono en caja tonal, app en mono mayúsculas, acciones, barra de tiempo de
+  1,5 px y cierre.
+- **OSD** de volumen, micrófono y brillo con píldora de 304×60, caja de icono tonal,
+  etiqueta mono, porcentaje y barra fina de 3 px.
+- **Bloqueo de sesión propio** (`WlSessionLock`): fondo capturado y desenfocado, reloj grande,
+  usuario, campo de contraseña con icono, botón degradado y desbloqueo por PAM.
+- **Greeter propio** (`qs-greeter`) para greetd: fondo y paleta del escritorio, reloj/fecha
+  en español, cuenta, sesiones (Hyprland, Plasma Wayland…), contraseña con PAM y teclado
+  completo; en el monitor principal la tarjeta y en el resto fondo + reloj.
+- **Agente polkit** propio (`org.freedesktop.PolicyKit1.Agent`): no hace falta `hyprpolkitagent`;
+  tarjeta tonal de 12 px sobre el escritorio normal (sin atenuar el fondo).
+- **Portapapeles** con historial de texto e imágenes (clic para copiar, borrar, limpiar).
+- **Notas** persistentes en JSON.
+- **Selector de fondos visual** con miniaturas por categoría, aleatorio, añadir desde el panel
+  (zenity) y aplicación por monitor; cada cambio regenera la paleta completa al instante.
+- **Temas dinámicos** a partir del fondo: paleta global calculada con Python + Pillow que
+  actualiza el shell en caliente, Kitty, btop, Qt6CT, GTK 3/4, KDE y Fuzzel.
+- **Fondos animados o imágenes por monitor** con `mpvpaper`, con fotograma de paleta.
+- **Capturas, grabación, brillo DDC/CI, volumen, selector de color, emojis** integrados.
+- **Sin errores QML**: log limpio (`TypeError`/`ReferenceError`/avisos resueltos) y
+  `hyprctl configerrors` vacío.
+
+---
+
+## Paquetes (GNU Stow)
+
+| Paquete | Destino en `$HOME` | Contenido |
+| --- | --- | --- |
+| `hypr` | `.config/hypr/` | `hyprland.lua`, módulos `config/*.lua` y scripts de brillo, volumen, capturas, color y grabación |
+| `quickshell` | `.config/quickshell/` y `.local/bin/{qs-*,emoji-picker}` | Shell QML completo + utilidades (`qs-msg`, `qs-sysinfo`, `qs-clipboard-capture`, `emoji-picker`) |
+| `kitty` | `.config/kitty/kitty.conf` | Terminal por defecto (colores en `themes/quickshell.conf`, generado) |
+| `btop` | `.config/btop/btop.conf` | Monitor de sistema con tema `quickshell` (generado) |
+| `fuzzel` | `.config/fuzzel/`, `.local/bin/app-launcher`, `.local/bin/fuzzel-theme-sync` | Lanzador Fuzzel y sincronización de paleta |
+| `qt6ct` | `.config/qt6ct/qt6ct.conf` | Qt usa la paleta generada (`colors/quickshell.conf`) |
+| `xdg` | `.config/mimeapps.list` | Aplicaciones por defecto (Helium, Dolphin, Kitty, Gwenview…) |
+| `swash` | `.config/swash/settings.ini` | Anotador de capturas |
+| `artcraft` | `.local/share/ai.storyteller.artcraft-launcher/app.ron` | Preferencias de ArtCraft |
+| `wallpapers` | `.local/bin/wallpaper-*`, `.config/wallpapers/wallpapers.conf.example` | Fondos por monitor, selector visual (panel Quickshell + Fuzzel de reserva) y generador de temas |
+
+`greeter/` no es un paquete Stow, sino del sistema: `sudo ./greeter/install.sh` instala
+`/etc/qs-greeter/hyprland.lua`, `/etc/xdg/quickshell/qs-greeter/` (QML),
+`/usr/local/bin/qs-greeter-session` y `/usr/local/bin/qs-greeter-info`, crea
+`/var/lib/qs-greeter` y deja `/etc/greetd/config.toml` apuntando al greeter propio.
+
+**No se versionan** (ignorados o fuera del repo): fondos personales
+(`~/.config/wallpapers/custom/`), `~/.config/wallpapers/wallpapers.conf`, la caché
+(`~/.cache/quickshell`, `~/.cache/wallpapers`, `~/.cache/wallpaper-theme`) ni los temas
+generados (`kitty/themes/quickshell.conf`, `btop/themes/quickshell.theme`,
+`qt6ct/colors/quickshell.conf`, `gtk-{3.0,4.0}/quickshell.css`,
+`color-schemes/quickshell.colors`, `kdeglobals`, `fuzzel/colors.ini`).
+
+---
+
+## Requisitos
+
+### Base (Arch / CachyOS)
+
+```bash
+sudo pacman -S hyprland quickshell python-pillow kitty fuzzel btop qt6ct \
+  mpvpaper ffmpeg ffmpegthumbnailer jq grim slurp swash gpu-screen-recorder \
+  wl-clipboard ddcutil polkit libnotify zenity playerctl wireplumber \
+  network-manager-applet blueman nm-connection-editor pavucontrol \
+  fastfetch cava stow
+```
+
+- **Hyprland** con configuración Lua (`hyprland.lua`).
+- **Quickshell** 0.3.x (probado con `quickshell 0.3.2-2` sobre Qt 6.12; usa `qs -n -d` y `qs ipc`).
+- **Python 3 + Pillow** (`python-pillow`) para `wallpaper-theme`.
+- **Kitty**, **Fuzzel** (en repos o en `~/.local/bin/fuzzel`), **btop**, **qt6ct**.
+- **mpvpaper**, **ffmpeg**, **ffmpegthumbnailer**, **jq** para fondos, miniaturas y paleta.
+- **grim**, **slurp**, **swash**, **wl-clipboard** para capturas y portapapeles;
+  **gpu-screen-recorder** para grabación.
+- **ddcutil** (brillo DDC/CI; `brightnessctl` opcional en portátiles), **polkit**, **libnotify**,
+  **zenity** (añadir fondos desde el panel), **playerctl**, **wireplumber/wpctl**.
+- **nm-applet**, **blueman-applet**, **pavucontrol**, **nm-connection-editor** para el centro de control.
+- **GNU Stow** (`stow`).
+- **greetd** (con usuario `greeter`) y `dbus-run-session` para el greeter propio;
+  **ffmpeg**/**ImageMagick** para el fondo del greeter.
+
+### Aplicaciones que arrancan en `exec.lua` (instálalas aparte)
+
+- **Helium** (`helium-browser-bin`, navegador por defecto, workspace 2).
+- **Legcord** (`legcord`, workspace 6).
+- **artcraft-launcher**.
+- **fonts**: `Adwaita Sans` (texto), `JetBrainsMono Nerd Font` (mono/iconos) y `Noto Color Emoji`.
+- Opcional: `cliphist`, `hyprlock`, `hypridle`, `swappy`, `wl-screenrec` **no** son necesarios
+  (el shell cubre portapapeles, bloqueo, anotador y grabación).
+
+---
+
+## Instalación
+
+### Un comando (recomendado, repo público)
+
+```bash
+python3 <(curl -fsSL https://raw.githubusercontent.com/zYukihh/VibeArchOS/main/install.py)
+```
+
+`install.py` clona el repo en `~/.local/share/VibeArchOS` (o usa el repo local si ya estás
+dentro de él), instala las dependencias oficiales con `pacman`, ejecuta `install.sh`, crea
+el comando `vibe-update` y configura `qs-greeter` como greeter de `greetd`. Solo pide `sudo`
+para los paquetes y el greeter. Opciones: `--dry-run`, `--skip-packages`, `--skip-greeter`,
+`--repo-dir DIR`.
+
+Actualizar más adelante:
+
+```bash
+vibe-update
+```
+
+### Manual
+
+```bash
+git clone https://github.com/zYukihh/VibeArchOS.git ~/dotfiles
+cd ~/dotfiles
+python3 install.py              # o: ./install.sh && sudo ./greeter/install.sh
+```
+
+`install.sh` hace `chmod +x` de todos los scripts, crea los directorios de caché/plantillas y
+enlaza los paquetes con `stow`. Si algún archivo de destino ya existe, Stow se negará a
+sobrescribirlo: haz copia o muévelo antes. Después:
+
+```bash
+hyprctl reload                  # o cierra sesión y vuelve a entrar
+~/.local/bin/wallpaper-apply --all   # aplica fondos y genera la paleta
+```
+
+Para instalar el **greeter gráfico propio** como greeter por defecto de `greetd` (y
+sustituir al de Noctalia):
+
+```bash
+sudo ./greeter/install.sh       # o: pkexec ./greeter/install.sh
+```
+
+Reinicia para verlo en el arranque (copia la paleta y el fondo actuales a
+`/var/lib/qs-greeter`). Si cambias archivos de `greeter/`, vuelve a ejecutar `install.sh`
+para actualizarlos en `/etc`.
+
+Al iniciar sesión, `config/exec.lua` arranca `qs -n -d`, `qs-clipboard-capture`, `nm-applet`,
+`blueman-applet`, los fondos y las apps habituales.
+
+### Desinstalar
+
+```bash
+cd ~/dotfiles
+stow -D hypr quickshell kitty btop fuzzel qt6ct xdg swash artcraft wallpapers
+```
+
+---
+
+## Estructura del repositorio
+
+```text
+hypr-noctalia-dotfiles/
+├── artcraft/     Preferencias de ArtCraft
+├── btop/         btop.conf (tema generado)
+├── fuzzel/       fuzzel.ini, colors.ini, app-launcher, fuzzel-theme-sync
+├── greeter/      greeter propio para greetd (QML, compositor Hyprland, scripts e install.sh)
+├── hypr/         hyprland.lua + config/*.lua + scripts/*.sh
+├── kitty/        kitty.conf (tema generado)
+├── qt6ct/        qt6ct.conf
+├── quickshell/   shell QML propio + utilidades .local/bin
+├── screenshots/  capturas para la documentación
+├── swash/        settings.ini
+├── wallpapers/   wallpaper-* (aplicar, listar, elegir, fijar, tema) + conf de ejemplo
+├── xdg/          mimeapps.list
+├── install.py    instalador todo-en-uno (dependencias + stow + greeter)
+├── update.sh     actualizador (enlazado como ~/.local/bin/vibe-update)
+├── install.sh    enlace de dotfiles con GNU Stow
+├── README.md     resumen
+└── DOCUMENTACION.txt  este documento
+```
+
+### Árbol del shell Quickshell
+
+```text
+quickshell/.config/quickshell/
+├── shell.qml                 ShellRoot: Bar, PanelHost, ToastHost, OsdHost por monitor +
+│                             LockScreen, PolkitAgentWindow e Ipc
+├── Ipc.qml                   Comandos IPC (qs ipc call shell …)
+├── bar/Bar.qml               Barra de 3 islas
+├── components/               PanelCard, BarButton, IconButton, TextButton,
+│                             ToggleSwitch, ShellSlider
+├── services/                 Theme, ShellState, Icons, Audio, Brightness, Media,
+│                             Notifications, Clipboard, Notes, SystemInfo, Wallpapers
+├── panels/                   PanelHost + 11 paneles:
+│                             ControlCenter, SystemPanel, MediaPanel, CalendarPanel,
+│                             ClipboardPanel, NotificationsPanel, SessionPanel,
+│                             SettingsPanel, SwitcherPanel, WallpaperPanel, NotesPanel
+├── notifications/ToastHost.qml
+├── osd/OsdHost.qml
+├── lock/                     LockScreen.qml, LockSurface.qml
+└── polkit/                   PolkitAgentWindow.qml
+
+quickshell/.local/bin/
+├── qs-msg                    Envía funciones IPC (kebab-case → camelCase)
+├── qs-sysinfo                JSON cada 1,5 s con métricas del sistema
+├── qs-clipboard-capture      Daemon wl-paste (texto/imagen) → historial JSON
+└── emoji-picker              Selector de emojis con Fuzzel + wl-copy
+
+greeter/
+├── etc/qs-greeter/hyprland.lua                 Compositor mínimo del greeter
+├── etc/xdg/quickshell/qs-greeter/              Interfaz QML (shell, Theme, GreeterData,
+│                                               GreeterBackground, GreeterSurface, qmldir)
+├── usr/local/bin/qs-greeter-session            Lanza Hyprland + Quickshell como greeter
+├── usr/local/bin/qs-greeter-info               Usuarios y sesiones gráficas en JSON
+└── install.sh                                  Instalación en /etc y /usr/local (root)
+```
+
+---
+
+## El shell Quickshell
+
+### Servicios (`services/`)
+
+| Singleton | Función |
+| --- | --- |
+| `Theme` | Lee `~/.cache/wallpaper-theme/theme.json` en caliente; paleta, radios, alturas, colores `glass`/`card`/`accent`, degradados y fuentes (`Adwaita Sans`, `JetBrainsMono Nerd Font`) |
+| `ShellState` | Estado global: panel abierto y monitor, barra oculta, OSD (tipo/valor/silencio/secuencia), bloqueo y suspensión |
+| `Icons` | Glifos Nerd Font centralizados |
+| `Audio` | Volumen y silencio del sink/micrófono vía PipeWire/wpctl |
+| `Brightness` | Brillo (DDC/CI o backlight) leído de `~/.cache/quickshell/brightness` |
+| `Media` | Reproductor MPRIS activo (prioriza el que suena) |
+| `Notifications` | Servidor de notificaciones, historial, popups, expiración, acciones y No molestar |
+| `Clipboard` | Historial de portapapeles (texto e imágenes) desde la caché JSON |
+| `Notes` | Notas persistentes en `~/.cache/quickshell/notes.json` |
+| `SystemInfo` | CPU, RAM, temperatura, uptime, carga, swap, procesos, núcleos y host; historial de 48 muestras para las gráficas |
+| `Wallpapers` | Lista de fondos, asignaciones y acciones (aplicar, añadir, aleatorio, recargar) |
+
+### Paneles
+
+| Panel | Atajo / IPC | Contenido |
+| --- | --- | --- |
+| Centro de control | `Super + R` · `control-center` | Wi‑Fi (redes y conexión), Bluetooth (dispositivos), audio (volumen, micrófono, salida), brillo, accesos a ajustes/portapapeles/sesión |
+| Monitor del sistema | `Super + Shift + M` · `system` | Tarjetas CPU/RAM/temperatura, gráficas sparkline de ~70 s, carga, swap, procesos y núcleos |
+| Reproductor | `Super + M` · `media` | Carátula, título/artista/álbum, controles, barra de progreso y volumen |
+| Calendario | reloj de la barra · `calendar` | Mes con navegación, día actual destacado y eventos/resumen |
+| Portapapeles | `Super + V` · `clipboard` | Historial de texto e imágenes, copiar, borrar y limpiar |
+| Notificaciones | campana · `notifications` | Historial, No molestar, descartar y limpiar |
+| Sesión | botón de apagado · `session` | Bloquear, suspender, cerrar sesión, reiniciar y apagar |
+| Ajustes | `Super + Z` / `Super + L` / `Super + F1` · `settings` | Paleta, regenerar tema, elegir fondo, barra, No molestar, accesos de sistema y lista de atajos |
+| Selector de ventanas | `Super + Shift + Tab` · `switcher` | Ventanas abiertas con búsqueda y filtro |
+| Fondos | `Super + W` · `wallpaper` | Miniaturas por categoría, aleatorio, añadir (zenity), abrir carpeta y recargar; aplica al monitor del panel |
+| Notas | `Super + Shift + N` · `notes` | Notas persistentes con edición y borrado |
+
+Todos los paneles comparten `PanelHost`: fondo **transparente** (el escritorio se ve normal,
+sin atenuar ni desenfocar; solo se pinta la tarjeta), apertura casi imperceptible (opacidad +
+8 px), `Esc` para cerrar y clic fuera para cerrar. Las tarjetas usan `PanelCard` (superficie
+tonal con degradado vertical sutil, borde *hairline* y padding de 20 px) y los controles
+comparten `TextButton`, `IconButton`, `BarButton`, `ToggleSwitch` y `ShellSlider` con estados
+hover/active/pressed coherentes.
+
+### Notificaciones, OSD, bloqueo y polkit
+
+- **`notifications/ToastHost.qml`**: ventana overlay arriba a la derecha del monitor enfocado;
+  cristal con hilo de luz, rail de acento (rojo para urgencia crítica), icono o glifo,
+  app/resumen/cuerpo, acciones, botón de cierre, barra de tiempo restante; clic en el cuerpo
+  abre el historial.
+- **`osd/OsdHost.qml`**: overlay inferior centrado solo en el monitor enfocado; píldora de
+  344×72 con icono en caja degradada, título, porcentaje o etiqueta «Silencio», barra con
+  punto de luz y animación de entrada.
+- **`lock/LockScreen.qml` + `LockSurface.qml`**: `WlSessionLock` por monitor; fondo capturado
+  y desenfocado con viñeta, reloj grande, fecha, chip de usuario, campo de contraseña con
+  icono, botón degradado y PAM (`Quickshell.Services.Pam`). Margen de gracia de 1,5 s tras
+  bloquear (Esc cancela), Intro desbloquea, Esc borra.
+- **`polkit/PolkitAgentWindow.qml`**: agente polkit con tarjeta tonal de 12 px sobre el
+  escritorio normal (sin atenuar el fondo).
+
+### Idiomas (`I18n`)
+
+- `services/I18n.qml` (shell) y `greeter/.../I18n.qml` (greeter) escuchan el locale del sistema:
+  `es_*` → español; cualquier otro → inglés. Las claves del diccionario son el texto en español
+  y `I18n.t(clave, ...args)` sustituye `%1`, `%2`…; los textos fijos no tienen coste si el
+  idioma es español.
+- Fechas, meses, días de la semana, saludos y el pie del calendario se generan con
+  `I18n.shortDate`, `I18n.longDate`, `I18n.monthYear`, `I18n.dateFooter` y `I18n.greeting`.
+- `app-launcher` y `emoji-picker` adaptan su placeholder con `LANG`; los scripts de Hyprland
+  usan `hypr/.config/hypr/scripts/i18n.sh` (`vibe_msg "ES" "EN"`) para sus notificaciones.
+- Para probar otro idioma sin cambiar el sistema: `LANG=en_US.UTF-8 qs -n -d` (shell) o
+  `TEST_LANG=en_US.UTF-8` en el greeter.
+
+### IPC y comandos
+
+```bash
+~/.local/bin/qs-msg <comando> [args...]        # traduce kebab-case a camelCase
+qs ipc call shell <funcionCamelCase> [args...] # llamada directa
+```
+
+| Comando (`qs-msg`) | Función IPC | Efecto |
+| --- | --- | --- |
+| `ping` / `echo <texto>` | `ping` / `echo` | Comprobación / eco |
+| `panel <nombre>` | `panel` | Alterna un panel por nombre |
+| `panel-open <nombre>` / `panel-close` | `panelOpen` / `panelClose` | Abre / cierra panel |
+| `control-center` | `controlCenter` | Alterna centro de control |
+| `notifications` | `notifications` | Alterna historial de notificaciones |
+| `media` | `media` | Alterna reproductor |
+| `calendar` | `calendar` | Alterna calendario |
+| `clipboard` | `clipboard` | Alterna portapapeles |
+| `session` | `session` | Alterna panel de sesión |
+| `settings` | `settings` | Alterna ajustes |
+| `switcher` | `switcher` | Alterna selector de ventanas |
+| `wallpaper` | `wallpaper` | Alterna selector de fondos |
+| `notes` | `notes` | Alterna notas |
+| `system` | `system` | Alterna monitor del sistema |
+| `bar-toggle` / `bar-hide` / `bar-show` | `barToggle` / `barHide` / `barShow` | Muestra u oculta la barra |
+| `osd-volume <0-100> <true\|false>` | `osdVolume` | Muestra OSD de volumen |
+| `osd-mic <0-100> <true\|false>` | `osdMic` | Muestra OSD de micrófono |
+| `osd-brightness <0-100>` | `osdBrightness` | Muestra OSD de brillo |
+| `lock` | `lock` | Bloquea la sesión |
+| `lock-suspend` | `lockSuspend` | Bloquea y suspende |
+| `dnd-toggle` | `dndToggle` | Alterna No molestar |
+| `clipboard-reload` | `clipboardReload` | Recarga el historial de portapapeles |
+| `reload` | `reload` | Recarga el shell |
+| `diag` | `diag` | Estado interno resumido (panel, DND, OSD, brillo, CPU…) |
+
+Ejemplos:
+
+```bash
+~/.local/bin/qs-msg control-center
+~/.local/bin/qs-msg osd-volume 48 false
+~/.local/bin/qs-msg lock
+~/.local/bin/qs-msg diag
+```
+
+### Utilidades (`quickshell/.local/bin/`)
+
+| Script | Función |
+| --- | --- |
+| `qs-msg` | Traduce comandos kebab-case a funciones IPC camelCase de Quickshell |
+| `qs-sysinfo` | Emite una línea JSON cada 1,5 s: `cpu`, `ram`, `temp`, `uptime`, `load1`, `swap`, `procs`, `cores`, `host` |
+| `qs-clipboard-capture` | Daemon `wl-paste` (texto e imagen) que guarda hasta 50 entradas en `~/.cache/quickshell/clipboard.json`; imágenes en `~/.cache/quickshell/clipboard-images/`; una sola instancia |
+| `emoji-picker` | Selector de emojis con Fuzzel (`--dmenu`) que copia al portapapeles con `wl-copy` |
+
+---
+
+## Atajos de teclado
+
+Se conservan los atajos de ArchEclipse (mismas teclas y acciones equivalentes con el shell nuevo).
+
+### Aplicaciones y shell
+
+| Atajo | Acción |
+| --- | --- |
+| `Super` (soltar) / `Super + A` | Abrir/cerrar Fuzzel |
+| `Super + Return` / `Super + Ctrl + Return` | Kitty / Kitty flotante |
+| `Super + P` / `Super + E` | btop en workspace 5 / Dolphin |
+| `Super + B` | Reiniciar el shell (`qs-msg reload`) |
+| `Super + Alt + Backspace` | Mostrar/ocultar la barra |
+| `Super + M` / `Super + R` / `Super + L` | Panel de media / centro de control / ajustes |
+| `Super + Shift + M` | Monitor del sistema |
+| `Super + W` | Selector de fondos (panel con miniaturas) |
+| `Super + Esc` / `Super + Shift + Esc` | Bloquear pantalla |
+| `Super + Ctrl + Esc` | Bloquear y suspender |
+| `Super + Ctrl + Shift + Esc` | Apagar |
+| `Super + V` / `Super + Shift + V` | Portapapeles |
+| `Super + Period` | Selector de emojis |
+| `Super + Shift + N` | Notas |
+| `Super + F1` / `Super + Z` | Ajustes del shell |
+| `Super + Shift + Tab` / `Alt + Tab` | Selector de ventanas / siguiente ventana |
+
+### Ventanas y workspaces
+
+| Atajo | Acción |
+| --- | --- |
+| `Super + Q` / `Super + Shift + Q` | Cerrar / matar ventana |
+| `Super + F` / `Super + D` | Pantalla completa / pseudo-maximizar |
+| `Super + Space` / `Super + Alt + Space` | Flotar / fijar ventana |
+| `Super + J` | Alternar split |
+| `Super + S` / `Super + Ctrl + S` | Workspace especial / mover ventana a especial |
+| `Super + Tab` | Workspace anterior |
+| `Super + 1..0`, `Super + Ctrl + 1..0`, `Super + Shift + 1..0` | Ir / mover / mover sin seguir al workspace |
+| `Super + KP_*` (teclado numérico) | Workspaces 11–20 (ir / mover / mover sin seguir) |
+| `Super + flechas` / `Ctrl + flechas` / `Shift + flechas` | Enfocar / mover / redimensionar ventana |
+| `Super + clic izq.` / `Super + clic der.` / `Super + Shift + clic izq.` | Mover / redimensionar / Kitty flotante en rectángulo |
+| `Super + rueda abajo/arriba` | Workspace siguiente/anterior |
+| `Alt + F11` / `Alt + F12` / `XF86Audio*` | Volumen, micrófono y multimedia (OSD propio) |
+| `Alt + F2` / `Alt + F3` / `XF86MonBrightness*` | Brillo DDC/CI/backlight (OSD propio) |
+
+### Capturas, grabación y color
+
+| Atajo | Acción |
+| --- | --- |
+| `Super + Shift + S` / `Print` | Captura del monitor / de área |
+| `Super + Ctrl + Shift + S` | Captura de área |
+| `Super + Alt + S` | Captura de todos los monitores |
+| `Super + Shift + P` | Cuentagotas (copia el color) |
+| `Super + Shift + R` / `Super + Ctrl + Shift + R` / `Super + Alt + R` | Grabar monitor / área / todos (alternar) |
+
+---
+
+## Greeter propio (`greeter/`)
+
+Sustituye a `noctalia-greeter` como pantalla de inicio de sesión de `greetd`. Está escrito en
+QML con `Quickshell.Services.Greetd`:
+
+- **Compositor**: `qs-greeter-session` arranca un Hyprland mínimo
+  (`/etc/qs-greeter/hyprland.lua`: sin decoración, sin blur, layout de teclado `es,us` y Bloq
+  Num) dentro de `dbus-run-session`, con `XDG_RUNTIME_DIR` y `HOME` propios del usuario
+  `greeter`. Hyprland lanza `qs -p /etc/xdg/quickshell/qs-greeter`.
+- **Interfaz** (`GreeterSurface.qml`): fondo con el fondo y la paleta actuales del escritorio
+  (sincronizados en `/var/lib/qs-greeter/background.jpg` y `theme.json`), reloj y fecha en
+  español, y tarjeta de cristal con saludo, cuenta (usuarios locales ≥ 1000), selector de
+  sesión (Hyprland, Plasma Wayland…; se omiten las variantes `uwsm`) y campo de contraseña.
+  En el monitor principal se muestra la tarjeta y se recibe el teclado; en los demás, fondo
+  y reloj.
+- **Teclado**: `Intro` envía, `↑`/`↓` cambia de sesión, `Esc` cancela la autenticación; clic
+  fuera del campo devuelve el foco a la contraseña. Estado de error y spinner integrados.
+- **Autenticación**: `Greetd.createSession(usuario)` → `authMessage`/`respond(contraseña)` →
+  `readyToLaunch` → `Greetd.launch(cmd, env)` con `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` y `PATH`. Los fallos de contraseña se muestran en
+  español.
+- **Datos**: `qs-greeter-info` (Python) emite en una línea JSON los usuarios y las sesiones
+  `.desktop` de `/usr/share/wayland-sessions` y `/usr/share/xsessions`; `qs-greeter-session` y
+  `qs-greeter-info` se instalan en `/usr/local/bin`.
+- **Sincronización**: `wallpaper-apply` genera `/var/lib/qs-greeter/background.jpg`
+  (1920×1080) y `wallpaper-theme` copia `theme.json` en cada cambio de fondo; el instalador
+  hace la sincronización inicial.
+- **Configuración de greetd**: `/etc/greetd/config.toml` queda con
+  `command = "/usr/local/bin/qs-greeter-session"` y `user = "greeter"` (el instalador guarda
+  una copia `config.toml.bak-*`). Su estética sigue la misma identidad que el shell (tarjeta
+  14 px, controles 7 px, acento plano y tipografía contenida).
+- **Depuración**: `/tmp/qs-greeter.log` (arranque del compositor) y
+  `/tmp/qs-greeter-runtime-961/quickshell/by-id/*/log.qslog` (log de Quickshell, legible con
+  `strings`). Para volver al greeter anterior, restaura la copia de
+  `/etc/greetd/config.toml.bak-*`.
+
+---
+
+## Hyprland (`hypr/.config/hypr/`)
+
+- `hyprland.lua` carga los módulos de `config/` en orden: `animations`, `env`, `general`,
+  `decoration`, `cursor`, `input`, `device`, `gesture`, `layouts`, `misc`, `monitor`,
+  `workspace`, `windowrule`, `layerrule`, `launcher`, `exec`, `bind`.
+- `config/monitor.lua`: `DP-1` 1920x1080 a la izquierda y `HDMI-A-1` 1920x1080 vertical a la derecha.
+- `config/workspace.lua`: workspace 1 en `DP-1`, workspace 10 en `HDMI-A-1`; el especial lanza
+  Kitty si está vacío.
+- `config/exec.lua`: exporta el entorno a systemd/D‑Bus, arranca `qs -n -d`,
+  `qs-clipboard-capture`, `nm-applet`, `blueman-applet`, `wallpaper-apply --all`, `btop` en el
+  workspace 5, Helium en el 2 y Legcord en el 6; reaplica el fondo al conectar un monitor.
+- `config/layerrule.lua`: blur e `ignore_alpha` para `quickshell-bar|panel|toast|osd|polkit`
+  y fade para `mpvpaper`, `selection`, `hyprpicker`.
+- `config/launcher.lua`: un toque de **Super** (al soltar) abre/cierra Fuzzel mediante
+  `~/.local/bin/app-launcher`.
+- `config/scripts/`: `drag.lua` (Kitty flotante bajo un rectángulo), `fullscreen.lua` (oculta la
+  barra con `qs-msg bar-hide/bar-show`), `init.lua`.
+- `scripts/`:
+  - `brightness.sh` — brillo DDC/CI o backlight; escribe `~/.cache/quickshell/brightness` y
+    lanza el OSD.
+  - `volume.sh` — volumen/micrófono + OSD.
+  - `screenshot.sh` — monitor/área/todos, guarda PNG, copia al portapapeles y notifica;
+    `--edit` abre swash.
+  - `screenshot-all.sh` — captura de todos los monitores.
+  - `color-pick.sh` — `hyprpicker` (copia HEX).
+  - `screenrecord.sh` — grabación con `gpu-screen-recorder` (monitor/área/todos, alternar).
+
+Iconos y fuentes: `JetBrainsMono Nerd Font` para iconos/mono y `Adwaita Sans` para texto.
+
+---
+
+## Fondos animados y selector visual
+
+`config/exec.lua` y los atajos usan `~/.local/bin/wallpaper-apply`, que lee
+`~/.config/wallpapers/wallpapers.conf` y lanza `mpvpaper` por monitor (vídeo o imagen). Extrae
+un fotograma con `ffmpeg` (o usa la imagen) y ejecuta `wallpaper-theme --frame` para regenerar
+toda la paleta del escritorio.
+
+- **`Super + W`** (o `wallpaper-select`): si el shell está activo abre el **panel de fondos**
+  (`WallpaperPanel`) con miniaturas 16:9 por categoría (vídeos con thumb vía
+  `ffmpegthumbnailer`/`ffmpeg`), botón **Aleatorio**, **Añadir…** (zenity, copia a
+  `~/.config/wallpapers/custom`), abrir carpeta y recargar. Al hacer clic aplica al monitor
+  donde está abierto el panel y regenera la paleta. Si el shell no está activo,
+  `wallpaper-select` cae al selector Fuzzel clásico.
+- **`wallpaper-list`**: lista categorías/items/asignaciones en JSON.
+- **`wallpaper-set <monitor|focused> <archivo|--random [categoría]>`**: actualiza
+  `wallpapers.conf` y aplica.
+- **`wallpaper-apply [--all|monitor]`**: aplica fondos y regenera la paleta.
+- **`wallpaper-theme [--frame <imagen>]`**: calcula la paleta a partir del fondo.
+
+Configuración local de ejemplo (`~/.config/wallpapers/wallpapers.conf`, no versionada):
+
+```ini
+dir = ~/.config/wallpapers/custom
+palette_output = DP-1
+DP-1 = mi-fondo.mp4
+HDMI-A-1 = otro-fondo.mp4
+```
+
+Formatos admitidos: vídeo (`mp4`, `webm`, `mkv`, `mov`) e imagen (`jpg`, `jpeg`, `png`, `webp`,
+`bmp`, `avif`, `gif`, `svg`). `palette_output` decide qué monitor define la paleta global; si
+se omite, se usa el último aplicado.
+
+---
+
+## Temas dinámicos
+
+`~/.local/bin/wallpaper-theme` (Python + Pillow) analiza el fotograma o la imagen activa y
+escribe:
+
+- `~/.cache/wallpaper-theme/theme.json` — lo consume `Theme.qml` en caliente con la escala
+  completa: `bgDeep`, `bg`, `surface`, `surfaceAlt`, `surfaceHigh`, `surfaceTop`, `fg`,
+  `fgDim`, `muted`, `faint`, `accent`, `accentHover`, `accentPressed`, `accentSoft`,
+  `accentFg`, `secondary`, `tertiary`, `success`, `warning`, `error`, `info` y `outline`.
+  Los niveles de texto y acento se ajustan automáticamente para mantener contraste; las
+  superficies desplazan ligeramente el tono dominante para dar profundidad cromática.
+- `~/.cache/wallpaper-theme/colors.json` — estilo pywal + `accent`/`accent_bright` (lo usa
+  `fuzzel-theme-sync`).
+- **Kitty**: `~/.config/kitty/themes/quickshell.conf` y recarga (`pkill -USR1 kitty`).
+- **btop**: `~/.config/btop/themes/quickshell.theme` y `color_theme = "quickshell"`.
+- **Qt6CT**: `~/.config/qt6ct/colors/quickshell.conf` y `color_scheme_path`.
+- **GTK 3/4**: `~/.config/gtk-{3.0,4.0}/quickshell.css` + `gtk.css` con
+  `@import url("quickshell.css");`.
+- **KDE**: `~/.local/share/color-schemes/quickshell.colors` y `~/.config/kdeglobals`.
+- **Fuzzel**: `fuzzel-theme-sync` lee `colors.json` y regenera `~/.config/fuzzel/colors.ini`
+  (fondo, selección, borde y texto derivados de la paleta activa); el lanzador usa geometría
+  de 9 px con selección de 6 px.
+
+Se puede ejecutar a mano:
+
+```bash
+~/.local/bin/wallpaper-theme --frame ~/ruta/al/fotograma.png
+```
+
+---
+
+## Solución de problemas
+
+- **Log del shell**: la instancia activa escribe en
+  `$XDG_RUNTIME_DIR/quickshell/by-id/<id>/log.qslog` (formato binario, legible con `strings`):
+
+  ```bash
+  LOG=$(ls -t "$XDG_RUNTIME_DIR"/quickshell/by-id/*/log.qslog | head -1)
+  strings "$LOG" | grep -Ei "TypeError|ReferenceError|Unable to assign|Error"
+  ```
+
+- **Quickshell avisa de versión de Qt**: el paquete debe estar compilado contra el Qt del
+  sistema. Este repo se probó con `quickshell 0.3.2-2` contra Qt 6.12; si aparecen avisos o
+  cuelgues raros, reconstruye `quickshell` contra tu Qt actual.
+- **Fuzzel no abre**: comprueba `command -v fuzzel` (paquete de repos) o
+  `~/.local/bin/fuzzel`; `app-launcher` prioriza el del `PATH`.
+- **No hay fondos**: revisa `~/.config/wallpapers/wallpapers.conf` y ejecuta
+  `~/.local/bin/wallpaper-apply --all`.
+- **Brillo**: `ddcutil detect` debe ver el monitor (DDC/CI activado); en portátil instala
+  `brightnessctl`.
+- **Polkit**: el agente lo proporciona el propio shell (`PolkitAgentWindow`); no arranques
+  `hyprpolkitagent` a la vez.
+- **No aparece el greeter / no arranca Hyprland tras limpiar ArchEclipse**: comprueba que
+  `/etc/greetd/config.toml` apunta a un greeter existente
+  (`/usr/local/bin/qs-greeter-session` si ya instalaste `qs-greeter`). Revisa
+  `journalctl -b -u greetd`, `systemctl status greetd`, `/tmp/qs-greeter.log` y el log de
+  Quickshell en `/tmp/qs-greeter-runtime-961/quickshell/by-id/`. El propio Hyprland se valida
+  con `Hyprland --verify-config`.
+- **El greeter no usa tu fondo o tu paleta**: ejecuta `~/.local/bin/wallpaper-apply --all`
+  (regenera `/var/lib/qs-greeter/background.jpg` y `theme.json`); comprueba que
+  `/var/lib/qs-greeter` pertenece a tu usuario y es escribible.
+- **Recargar el shell**: `~/.local/bin/qs-msg reload` (equivale a `Super + B`); tras recargar
+  espera 2–3 s antes de lanzar otro comando IPC.
+- **Reiniciar a mano**: `pkill -x qs; qs -n -d` (se demoniza; el autostart lo relanza al
+  iniciar sesión).
+- **Portapapeles**: si no se actualiza, `pkill -f qs-clipboard-captur[e]` y relanza
+  `~/.local/bin/qs-clipboard-capture`; el historial vive en
+  `~/.cache/quickshell/clipboard.json`.
+- **`XDG_RUNTIME_DIR` cambia de sesión**: `wallpaper-apply` recrea
+  `$XDG_RUNTIME_DIR/wallpapers` para los PID de `mpvpaper` y los fotogramas.
+- **Teclado**: la configuración asume `es,us` con `grp:alt_shift_toggle`; cámbialo en
+  `config/input.lua`.
+
+---
+
+## Limpieza de ArchEclipse y Noctalia
+
+Los restos propios de ArchEclipse ya se quitaron del escritorio y del repo. Si quieres
+desinstalar los paquetes antiguos (revisa dependencias; **no desinstales `quickshell`**, que
+ahora es el shell):
+
+```bash
+sudo pacman -Rns coloreclipse-git walleclipse-git cwal-git \
+  nwg-drawer nwg-displays rofi alacritty foot
+```
+
+Y borrar el greeter que quedó fuera de paquetes **solo después** de dejar de apuntar a él
+en `greetd` (si lo borras antes, greetd falla al arrancar y no aparece ningún greeter):
+
+```bash
+# 1) Apunta greetd a un greeter que exista (p. ej. noctalia-greeter-session)
+sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
+sudo tee /etc/greetd/config.toml >/dev/null <<'EOF'
+[terminal]
+vt = 1
+
+[default_session]
+command = "/usr/bin/noctalia-greeter-session"
+user = "greeter"
+EOF
+sudo systemctl reset-failed greetd
+
+# 2) Ahora sí, borra el greeter viejo
+sudo rm -rf /etc/xdg/quickshell/archeclipse-greeter
+sudo rmdir /etc/xdg/quickshell 2>/dev/null || true
+```
+
+Con el greeter propio instalado (`sudo ./greeter/install.sh`), `noctalia-greeter` ya no es
+necesario: puedes desinstalar `noctalia`, `noctalia-greeter`, `fastfetch` y `cava` cuando
+quieras (`sudo pacman -Rns noctalia noctalia-greeter`). Asegúrate antes de que
+`/etc/greetd/config.toml` apunta a `/usr/local/bin/qs-greeter-session`. `~/.dotfiles` y
+`~/Applications` no se tocan.
+
+---
+
+## Publicar en GitHub
+
+```bash
+cd ~/dotfiles
+git remote add origin git@github.com:<usuario>/<repo>.git
+git push -u origin main
+```
+
+Si quieres otro nombre para el repositorio, cámbialo en GitHub y en la URL del clone de este
+documento.
+
+---
+
+## Créditos y notas
+
+- Configuración de Hyprland en Lua y atajos heredados de **ArchEclipse**.
+- El shell original sustituía a **Noctalia**; todo el QML de este repo es propio y está pensado
+  para **Quickshell 0.3.2**.
+- Capturas tomadas con `grim` en `DP-1` (1920×1080) y `HDMI-A-1` (1080×1920).
+- Los fondos de las capturas son personales y no se incluyen en el repositorio.

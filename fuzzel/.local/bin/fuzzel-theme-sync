@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Regenera ~/.config/fuzzel/colors.ini a partir de una paleta JSON.
+
+Formato esperado (estilo pywal):
+    {"special": {"background": "#rrggbb", "foreground": "#rrggbb"},
+     "colors": {"color0": "#...", ..., "color15": "#..."}}
+
+Orden de búsqueda:
+  1. Argumento de línea de comandos (ruta a un colors.json).
+  2. Variable de entorno FUZZEL_PALETTE_SOURCE.
+  3. El colors.json más reciente en $XDG_CACHE_HOME/<herramienta>/colors.json
+     (o ~/.cache/<herramienta>/colors.json).
+
+Si no hay ninguna paleta disponible, no toca colors.ini y sale con 0 para
+no romper el lanzamiento del lanzador.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+HOME = Path(os.environ.get("HOME") or os.path.expanduser("~"))
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (HOME / ".cache"))
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config"))
+DST = CONFIG_DIR / "fuzzel" / "colors.ini"
+
+
+def hex6(value, fallback):
+    if not value or not isinstance(value, str):
+        return fallback
+    v = value.strip().lstrip("#")
+    if len(v) == 8:  # #RRGGBBAA -> ignorar alfa
+        v = v[:6]
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    if len(v) != 6:
+        return fallback
+    try:
+        int(v, 16)
+    except ValueError:
+        return fallback
+    return v.lower()
+
+
+def rgba(value, alpha):
+    """#rrggbb + alpha 0..1 -> rrggbbaa (formato fuzzel, sin #)."""
+    a = max(0, min(255, round(alpha * 255)))
+    return f"{value}{a:02x}"
+
+
+def mix(a, b, t):
+    """Mezcla lineal de dos colores #rrggbb (t=0 -> a, t=1 -> b)."""
+    out = []
+    for i in (0, 2, 4):
+        ca = int(a[i:i + 2], 16)
+        cb = int(b[i:i + 2], 16)
+        out.append(f"{round(ca + (cb - ca) * t):02x}")
+    return "".join(out)
+
+
+def explicit_path():
+    raw = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FUZZEL_PALETTE_SOURCE", "")
+    if not raw:
+        return None
+    return Path(raw).expanduser()
+
+
+def auto_candidates():
+    candidates = []
+    if CACHE_DIR.is_dir():
+        candidates.extend(p for p in CACHE_DIR.glob("*/colors.json") if p.is_file())
+        direct = CACHE_DIR / "colors.json"
+        if direct.is_file():
+            candidates.append(direct)
+    return sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def load_palette(path):
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not isinstance(data.get("special"), dict) or not isinstance(data.get("colors"), dict):
+        raise ValueError("estructura inesperada (se esperaban 'special' y 'colors')")
+    return data
+
+
+def render(data):
+    special = data["special"]
+    colors = data["colors"]
+
+    bg = hex6(special.get("background"), "2b0b09")
+    fg = hex6(special.get("foreground"), "d4cecd")
+    # wallpaper-theme añade "accent"/"accent_bright"; si no, paleta pywal clásica.
+    accent = hex6(data.get("accent") or colors.get("color6"), "cb4552")
+    bright = hex6(data.get("accent_bright") or colors.get("color14"), accent)
+    selection_match = mix(bright, "ffffff", 0.30)
+    surface_high = hex6(data.get("surface_top"), bg)
+    border = mix(surface_high, accent, 0.42)
+
+    return "\n".join([
+        "# Paleta de Fuzzel — editable a mano; fuzzel-theme-sync la regenera si hay una paleta del sistema.",
+        "[colors]",
+        f"background={rgba(bg, 0.94)}",
+        f"text={fg}ff",
+        f"message={fg}ff",
+        f"prompt={bright}ff",
+        f"placeholder={rgba(fg, 0.55)}",
+        f"input={fg}ff",
+        f"match={bright}ff",
+        f"selection={rgba(accent, 0.26)}",
+        f"selection-text={fg}ff",
+        f"selection-match={selection_match}ff",
+        f"counter={rgba(fg, 0.50)}",
+        f"border={rgba(border, 0.55)}",
+        "",
+    ])
+
+
+def write_colors(text):
+    dst = DST
+    if dst.is_symlink():
+        # Si colors.ini está gestionado por stow, actualizar el destino real
+        # para no reemplazar el enlace simbólico por un archivo normal.
+        dst = dst.resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, dst)
+
+
+def main():
+    explicit = explicit_path()
+    if explicit is not None:
+        if not explicit.is_file():
+            print(f"fuzzel-theme-sync: no existe la paleta {explicit}", file=sys.stderr)
+            return 1
+        try:
+            data = load_palette(explicit)
+        except Exception as exc:  # noqa: BLE001
+            print(f"fuzzel-theme-sync: no se pudo leer {explicit}: {exc}", file=sys.stderr)
+            return 1
+        write_colors(render(data))
+        print(f"fuzzel-theme-sync: colors.ini actualizado desde {explicit}")
+        return 0
+
+    last_error = None
+    for path in auto_candidates():
+        try:
+            data = load_palette(path)
+        except Exception as exc:  # noqa: BLE001
+            last_error = (path, exc)
+            continue
+        write_colors(render(data))
+        print(f"fuzzel-theme-sync: colors.ini actualizado desde {path}")
+        return 0
+
+    if last_error is not None:
+        path, exc = last_error
+        print(f"fuzzel-theme-sync: paleta ignorada {path}: {exc}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

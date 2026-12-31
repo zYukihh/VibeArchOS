@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# Aplica fondos de pantalla por monitor con mpvpaper (vídeos e imágenes) y
+# genera la paleta del escritorio (wallpaper-theme) desde un fotograma/imagen
+# del fondo activo: shell Quickshell, Kitty, btop, Qt, GTK, KDE y Fuzzel.
+#
+# Uso:
+#   wallpaper-apply [--all] [--monitor SALIDA]
+#
+# Configuración local: ~/.config/wallpapers/wallpapers.conf
+#   dir = ~/.config/wallpapers/custom       (puede repetirse)
+#   palette_output = DP-1                   (opcional)
+#   DP-1 = mi-video.mp4                     (opcional, por monitor)
+#   HDMI-A-1 = /ruta/absoluta/fondo.png     (opcional, por monitor)
+set -uo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wallpapers"
+CONFIG_FILE="$CONFIG_DIR/wallpapers.conf"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/wallpapers"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/wallpapers"
+FRAME_DIR="$CACHE_DIR/frames"
+LOG_DIR="$CACHE_DIR/logs"
+GREETER_DIR="${QS_GREETER_DATA:-/var/lib/qs-greeter}"
+
+mkdir -p "$CACHE_DIR" "$RUNTIME_DIR" "$FRAME_DIR" "$LOG_DIR"
+
+declare -a WALL_DIRS=()
+declare -A ASSIGN=()
+PALETTE_OUTPUT=""
+PALETTE_SET=0
+
+expand_path() {
+    case "$1" in
+        "~") printf '%s\n' "$HOME" ;;
+        "~/"*) printf '%s/%s\n' "$HOME" "${1#\~/}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+load_config() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        WALL_DIRS=("$CONFIG_DIR/custom")
+        return 0
+    fi
+
+    local line key value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        [[ "$line" == *=* ]] || continue
+        key="$(trim "${line%%=*}")"
+        value="$(trim "${line#*=}")"
+        [[ -n "$key" && -n "$value" ]] || continue
+        case "$key" in
+            dir)
+                WALL_DIRS+=("$(expand_path "$value")")
+                ;;
+            palette_output)
+                PALETTE_OUTPUT="$value"
+                ;;
+            *)
+                ASSIGN["$key"]="$value"
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+
+    if ((${#WALL_DIRS[@]} == 0)); then
+        WALL_DIRS=("$CONFIG_DIR/custom")
+    fi
+}
+
+resolve_wallpaper() {
+    local output="$1"
+    local value="${ASSIGN[$output]:-}"
+    local dir candidate
+
+    if [[ -n "$value" ]]; then
+        candidate="$(expand_path "$value")"
+        if [[ "$candidate" = /* && -f "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        if [[ "$candidate" == /* ]]; then
+            return 1
+        fi
+        for dir in "${WALL_DIRS[@]}"; do
+            if [[ -f "$dir/$candidate" ]]; then
+                printf '%s\n' "$dir/$candidate"
+                return 0
+            fi
+        done
+    fi
+
+    # Sin asignación válida: primer archivo multimedia del primer directorio.
+    for dir in "${WALL_DIRS[@]}"; do
+        [[ -d "$dir" ]] || continue
+        candidate="$(find "$dir" -maxdepth 2 -type f \
+            \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.mov' \
+            -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
+            -printf '%p\n' 2>/dev/null | sort | head -n 1)"
+        if [[ -n "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+mpvpaper_pids_for() {
+    local output="$1" pid
+    for pid in $(pgrep -x mpvpaper 2>/dev/null || true); do
+        [[ -r "/proc/$pid/cmdline" ]] || continue
+        if tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$output"; then
+            printf '%s\n' "$pid"
+        fi
+    done
+}
+
+stop_monitor() {
+    local output="$1" pidfile="$RUNTIME_DIR/mpvpaper-$output.pid" pid
+    if [[ -f "$pidfile" ]]; then
+        pid="$(cat "$pidfile" 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[0-9]+$ ]] && [[ -r "/proc/$pid/cmdline" ]]; then
+            if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'mpvpaper'; then
+                kill "$pid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$pidfile"
+    fi
+
+    # Limpia procesos huérfanos de esta salida que no estén en el pidfile.
+    local -a pids=()
+    mapfile -t pids < <(mpvpaper_pids_for "$output")
+    ((${#pids[@]} > 0)) || return 0
+
+    for pid in "${pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+
+    # mpvpaper puede ignorar SIGTERM/SIGINT mientras reproduce: espera un poco
+    # y, si sigue vivo, termínalo con SIGKILL para no duplicar procesos.
+    local attempt
+    for attempt in 1 2 3 4 5 6; do
+        sleep 0.1
+        mapfile -t pids < <(mpvpaper_pids_for "$output")
+        ((${#pids[@]} == 0)) && return 0
+    done
+    for pid in "${pids[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+    sleep 0.1
+}
+
+frame_for() {
+    local file="$1" hash frame
+    hash="$(printf '%s|%s|%s' "$file" "$(stat -c '%s' "$file" 2>/dev/null)" "$(stat -c '%Y' "$file" 2>/dev/null)" | md5sum | cut -d' ' -f1)"
+    frame="$FRAME_DIR/$hash.jpg"
+    if [[ ! -s "$frame" ]]; then
+        local tmp="$frame.tmp.$$.jpg"
+        if ! ffmpeg -hide_banner -loglevel error -y -ss 2 -i "$file" -frames:v 1 -vf 'scale=640:-2' -q:v 3 "$tmp" 2>/dev/null || [[ ! -s "$tmp" ]]; then
+            rm -f "$tmp"
+            if ! ffmpeg -hide_banner -loglevel error -y -ss 0 -i "$file" -frames:v 1 -vf 'scale=640:-2' -q:v 3 "$tmp" 2>/dev/null || [[ ! -s "$tmp" ]]; then
+                rm -f "$tmp"
+                return 1
+            fi
+        fi
+        mv -f "$tmp" "$frame"
+    fi
+    printf '%s\n' "$frame"
+}
+
+apply_theme() {
+    local output="$1" frame_file="$RUNTIME_DIR/palette-$output" frame="" theme_bin=""
+    [[ -f "$frame_file" ]] && frame="$(cat "$frame_file" 2>/dev/null || true)"
+    [[ -n "$frame" && -f "$frame" ]] || return 0
+    if [[ -x "$SCRIPT_DIR/wallpaper-theme" ]]; then
+        theme_bin="$SCRIPT_DIR/wallpaper-theme"
+    elif [[ -x "$HOME/.local/bin/wallpaper-theme" ]]; then
+        theme_bin="$HOME/.local/bin/wallpaper-theme"
+    fi
+    if [[ -z "$theme_bin" ]]; then
+        echo "wallpaper-apply: no se encontró wallpaper-theme; se omite la paleta" >&2
+        return 0
+    fi
+    "$theme_bin" --frame "$frame" || echo "wallpaper-apply: wallpaper-theme falló para $output" >&2
+}
+
+sync_greeter_background() {
+    local file="$1" tmp ext lower
+    [[ -d "$GREETER_DIR" && -w "$GREETER_DIR" ]] || return 0
+    tmp="$GREETER_DIR/background.tmp.$$.jpg"
+    lower="${file,,}"
+    ext="${lower##*.}"
+    case "$ext" in
+        jpg|jpeg|png|webp|bmp|avif|gif)
+            if command -v magick >/dev/null 2>&1; then
+                magick "$file" -resize '1920x1080^' -gravity center -extent 1920x1080 -quality 88 "$tmp" 2>/dev/null || true
+            fi
+            ;;
+        *)
+            if command -v ffmpeg >/dev/null 2>&1; then
+                ffmpeg -hide_banner -loglevel error -y -ss 2 -i "$file" -frames:v 1 \
+                    -vf 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' \
+                    -q:v 2 "$tmp" 2>/dev/null \
+                    || ffmpeg -hide_banner -loglevel error -y -ss 0 -i "$file" -frames:v 1 \
+                        -vf 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' \
+                        -q:v 2 "$tmp" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    if [[ -s "$tmp" ]]; then
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$GREETER_DIR/background.jpg"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+apply_monitor() {
+    local output="$1" file frame pid ext lower
+    if ! file="$(resolve_wallpaper "$output")"; then
+        printf 'wallpaper-apply: no hay fondo para %s\n' "$output" >&2
+        return 1
+    fi
+
+    stop_monitor "$output"
+    sleep 0.15
+
+    nohup mpvpaper -o "no-audio loop panscan=1.0 hwdec=auto-safe image-display-duration=inf" \
+        "$output" "$file" >"$LOG_DIR/mpvpaper-$output.log" 2>&1 &
+    pid=$!
+    printf '%s\n' "$pid" > "$RUNTIME_DIR/mpvpaper-$output.pid"
+
+    lower="${file,,}"
+    ext="${lower##*.}"
+    case "$ext" in
+        jpg|jpeg|png|webp|bmp|avif|gif)
+            frame="$file"
+            ;;
+        *)
+            frame="$(frame_for "$file" || true)"
+            ;;
+    esac
+
+    if [[ -n "$frame" && -f "$frame" ]]; then
+        printf '%s\n' "$frame" > "$RUNTIME_DIR/palette-$output"
+    fi
+    sync_greeter_background "$file" || true
+    printf 'wallpaper-apply: %s <- %s\n' "$output" "$file"
+}
+
+hypr_monitors() {
+    hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.disabled != true) | .name' 2>/dev/null
+}
+
+
+
+main() {
+    local -a requested=()
+    local all=0 monitor="" output
+    while (($#)); do
+        case "$1" in
+            --all) all=1; shift ;;
+            --monitor)
+                [[ $# -ge 2 ]] || { echo "--monitor requiere un nombre de salida" >&2; exit 2; }
+                monitor="$2"; requested+=("$monitor"); shift 2 ;;
+            -h|--help)
+                sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            *) echo "Opción desconocida: $1" >&2; exit 2 ;;
+        esac
+    done
+
+    load_config
+
+    local -a outputs=()
+    if ((all)); then
+        mapfile -t outputs < <(hypr_monitors)
+    elif ((${#requested[@]} > 0)); then
+        outputs=("${requested[@]}")
+    else
+        monitor="$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.monitor // empty' 2>/dev/null || true)"
+        [[ -n "$monitor" ]] || monitor="$(hypr_monitors | head -n 1)"
+        outputs=("$monitor")
+    fi
+
+    if ((${#outputs[@]} == 0)); then
+        echo "wallpaper-apply: no se encontraron monitores" >&2
+        exit 1
+    fi
+
+    # Aplica primero los monitores que no definen la paleta y al final palette_output.
+    local -a ordered=()
+    if [[ -n "$PALETTE_OUTPUT" ]]; then
+        for output in "${outputs[@]}"; do
+            [[ "$output" == "$PALETTE_OUTPUT" ]] || ordered+=("$output")
+        done
+        for output in "${outputs[@]}"; do
+            [[ "$output" == "$PALETTE_OUTPUT" ]] && ordered+=("$output")
+        done
+    else
+        ordered=("${outputs[@]}")
+    fi
+
+    local applied=0
+    local -a applied_outputs=()
+    for output in "${ordered[@]}"; do
+        [[ -n "$output" ]] || continue
+        if apply_monitor "$output"; then
+            applied=$((applied + 1))
+            applied_outputs+=("$output")
+        fi
+    done
+
+    if ((applied > 0)); then
+        # La paleta global se toma de palette_output si se conoce su fotograma;
+        # si no, del último monitor aplicado con fotograma disponible.
+        local theme_output=""
+        if [[ -n "$PALETTE_OUTPUT" && -f "$RUNTIME_DIR/palette-$PALETTE_OUTPUT" ]]; then
+            theme_output="$PALETTE_OUTPUT"
+        else
+            for output in "${applied_outputs[@]}"; do
+                if [[ -f "$RUNTIME_DIR/palette-$output" ]]; then
+                    theme_output="$output"
+                fi
+            done
+        fi
+        if [[ -n "$theme_output" ]]; then
+            apply_theme "$theme_output"
+        fi
+    fi
+    ((applied > 0))
+}
+
+main "$@"

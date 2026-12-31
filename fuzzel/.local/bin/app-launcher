@@ -1,0 +1,31 @@
+#!/bin/sh
+# Abre o cierra Fuzzel: la misma tecla Super hace de interruptor.
+# Antes de abrir, sincroniza la paleta si hay una disponible.
+set -u
+
+if pgrep -x fuzzel >/dev/null 2>&1; then
+    pkill -x fuzzel
+    exit 0
+fi
+
+sync="$HOME/.local/bin/fuzzel-theme-sync"
+if [ -x "$sync" ]; then
+    "$sync" >/dev/null 2>&1 || true
+fi
+
+lang="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+case "$lang" in
+    es|es_*|ES|ES_*) placeholder="Buscar aplicaciones…"; err="app-launcher: no se encontró fuzzel (instálalo o ponlo en ~/.local/bin)." ;;
+    *) placeholder="Search apps…"; err="app-launcher: fuzzel not found (install it or put it in ~/.local/bin)." ;;
+esac
+
+if command -v fuzzel >/dev/null 2>&1; then
+    exec fuzzel --placeholder "$placeholder" "$@"
+fi
+
+if [ -x "$HOME/.local/bin/fuzzel" ]; then
+    exec "$HOME/.local/bin/fuzzel" --placeholder "$placeholder" "$@"
+fi
+
+printf '%s\n' "$err" >&2
+exit 127

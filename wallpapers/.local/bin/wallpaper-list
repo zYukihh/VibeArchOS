@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Lista los fondos disponibles en JSON para el panel WallpaperPanel.qml.
+
+Uso: wallpaper-list [--thumbs]
+
+Configuración: ~/.config/wallpapers/wallpapers.conf
+  dir = ~/.config/wallpapers/custom   (puede repetirse)
+  palette_output = DP-1
+  DP-1 = archivo.mp4
+
+Salida:
+{
+  "categories": [
+    {"name": "custom", "dir": "/...", "items": [
+      {"path": "...", "name": "fondo.mp4", "video": true, "gif": false,
+       "thumb": "/.../.cache/quickshell/wallpaper-thumbs/<hash>.jpg"}
+    ]}
+  ],
+  "assign": {"DP-1": "fondo.mp4", ...},
+  "paletteOutput": "DP-1",
+  "focused": "DP-1",
+  "activePath": {"DP-1": "/abs/path/fondo.mp4"}
+}
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path(os.environ.get("HOME") or os.path.expanduser("~"))
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "wallpapers"
+CONF = CONFIG / "wallpapers.conf"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "quickshell" / "wallpaper-thumbs"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "wallpapers"
+
+VIDEO_EXT = {"mp4", "webm", "mkv", "mov"}
+IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "avif", "gif", "svg"}
+
+
+def expand(value: str) -> str:
+    value = value.strip().strip('"').strip("'")
+    if value == "~":
+        return str(HOME)
+    if value.startswith("~/"):
+        return str(HOME / value[2:])
+    return os.path.expandvars(value)
+
+
+def load_config():
+    dirs: list[str] = []
+    assign: dict[str, str] = {}
+    palette_output = ""
+    if CONF.is_file():
+        for raw in CONF.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0]
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if not key or not value:
+                continue
+            if key == "dir":
+                dirs.append(expand(value))
+            elif key == "palette_output":
+                palette_output = value
+            else:
+                assign[key] = value
+    if not dirs:
+        dirs = [str(CONFIG / "custom")]
+    return dirs, assign, palette_output
+
+
+def is_media(name: str) -> bool:
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return ext in VIDEO_EXT or ext in IMAGE_EXT
+
+
+def thumb_path(path: Path) -> Path:
+    st = path.stat()
+    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
+    return CACHE / f"{key}.jpg"
+
+
+def make_thumb(path: Path, dest: Path):
+    if dest.is_file() and dest.stat().st_size > 0:
+        return
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(f".tmp.{os.getpid()}.jpg")
+    ok = False
+    if shutil.which("ffmpegthumbnailer"):
+        try:
+            r = subprocess.run(
+                ["ffmpegthumbnailer", "-i", str(path), "-o", str(tmp), "-s", "480",
+                 "-q", "6", "-f", "-t", "20%"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+            ok = r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0
+        except Exception:
+            ok = False
+    if not ok and shutil.which("ffmpeg"):
+        for ss in ("2", "0"):
+            try:
+                r = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", ss,
+                     "-i", str(path), "-frames:v", "1", "-vf", "scale=480:-2",
+                     "-q:v", "4", str(tmp)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    ok = True
+                    break
+            except Exception:
+                ok = False
+    if ok:
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            pass
+    else:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def collect(dirs: list[str], with_thumbs: bool):
+    groups: dict[str, dict] = {}
+    order: list[str] = []
+    seen_paths: set[str] = set()
+    pending_thumbs: list[tuple[Path, Path]] = []
+
+    for d in dirs:
+        base = Path(d)
+        if not base.is_dir():
+            continue
+        base_name = base.name or "fondos"
+        try:
+            files = sorted(base.rglob("*"))
+        except OSError:
+            continue
+        for path in files:
+            try:
+                if not path.is_file() or not is_media(path.name):
+                    continue
+                real = str(path.resolve())
+            except OSError:
+                continue
+            if real in seen_paths:
+                continue
+            seen_paths.add(real)
+            rel = path.relative_to(base)
+            if len(rel.parts) > 1:
+                cat_name = f"{base_name}/{rel.parts[0]}"
+            else:
+                cat_name = base_name
+            ext = path.suffix.lower().lstrip(".")
+            video = ext in VIDEO_EXT
+            gif = ext == "gif"
+            thumb = ""
+            if video:
+                try:
+                    dest = thumb_path(path)
+                except OSError:
+                    dest = None
+                if dest is not None:
+                    if with_thumbs and not dest.is_file():
+                        pending_thumbs.append((path, dest))
+                    thumb = str(dest) if dest.is_file() else ""
+            else:
+                thumb = str(path)
+            if cat_name not in groups:
+                groups[cat_name] = {"name": cat_name, "dir": str(base), "items": []}
+                order.append(cat_name)
+            groups[cat_name]["items"].append({
+                "path": real,
+                "name": path.name,
+                "video": video,
+                "gif": gif,
+                "thumb": thumb,
+            })
+
+    if with_thumbs and pending_thumbs:
+        workers = min(4, len(pending_thumbs))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(make_thumb, p, d) for p, d in pending_thumbs]
+            for f in concurrent.futures.as_completed(futures):
+                try:
+                    f.result()
+                except Exception:
+                    pass
+        # Rellenar los thumbs recién generados
+        for cat in groups.values():
+            for item in cat["items"]:
+                if item["video"] and not item["thumb"]:
+                    try:
+                        dest = thumb_path(Path(item["path"]))
+                        if dest.is_file():
+                            item["thumb"] = str(dest)
+                    except OSError:
+                        pass
+
+    return [groups[name] for name in order if groups[name]["items"]]
+
+
+def resolve_assignments(dirs: list[str], assign: dict[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for mon, value in assign.items():
+        candidate = Path(expand(value))
+        if not candidate.is_absolute():
+            for d in dirs:
+                p = Path(d) / candidate
+                if p.is_file():
+                    candidate = p
+                    break
+        try:
+            if candidate.is_file():
+                out[mon] = str(candidate.resolve())
+        except OSError:
+            pass
+    return out
+
+
+def focused_monitor() -> str:
+    if not shutil.which("hyprctl"):
+        return ""
+    try:
+        r = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0:
+            data = json.loads(r.stdout or "{}")
+            mon = data.get("monitor")
+            if mon:
+                return str(mon)
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=3)
+        for m in json.loads(r.stdout or "[]"):
+            if m.get("focused"):
+                return str(m.get("name") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def main():
+    with_thumbs = "--thumbs" in sys.argv[1:]
+    dirs, assign, palette_output = load_config()
+    categories = collect(dirs, with_thumbs)
+    active = resolve_assignments(dirs, assign)
+    payload = {
+        "categories": categories,
+        "assign": assign,
+        "activePath": active,
+        "paletteOutput": palette_output,
+        "focused": focused_monitor(),
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

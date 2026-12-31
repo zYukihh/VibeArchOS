@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Asigna un fondo a un monitor y lo aplica (con su paleta de tema).
+#
+# Uso:
+#   wallpaper-set <monitor|focused> <ruta|archivo|--random [categoría]>
+#
+# - <archivo> puede ser una ruta absoluta o un nombre relativo a los `dir` de
+#   ~/.config/wallpapers/wallpapers.conf.
+# - --random elige al azar entre los fondos disponibles (opcionalmente de una
+#   categoría concreta, p. ej. "custom").
+# Guarda la asignación en wallpapers.conf y llama a wallpaper-apply.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wallpapers"
+CONFIG_FILE="$CONFIG_DIR/wallpapers.conf"
+
+usage() {
+    echo "Uso: $(basename "$0") <monitor|focused> <archivo|--random [categoría]>" >&2
+    exit 2
+}
+(($# >= 2)) || usage
+
+target="$1"; shift
+selector="$1"; shift || true
+category="${1:-}"
+
+if [[ "$target" == "focused" ]]; then
+    target="$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.monitor // empty' 2>/dev/null || true)"
+    [[ -n "$target" ]] || target="$(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused) | .name' 2>/dev/null | head -n1 || true)"
+    [[ -n "$target" ]] || { echo "wallpaper-set: no se pudo resolver el monitor enfocado" >&2; exit 1; }
+fi
+
+# 1) resolver la ruta del fondo (y su valor a guardar en config: nombre relativo si aplica).
+list_json="$("$SCRIPT_DIR/wallpaper-list")"
+chosen_path=""
+chosen_value=""
+
+if [[ "$selector" == "--random" ]]; then
+    chosen_path="$(printf '%s' "$list_json" | jq -r --arg cat "$category" '
+        [ .categories[] | select($cat == "" or .name == $cat) | .items[] ] | if length == 0 then "" else .[ (now * 1000000 | floor) % length ].path end
+    ' 2>/dev/null || true)"
+    [[ -n "$chosen_path" ]] || { echo "wallpaper-set: no hay fondos para elegir al azar${category:+ en $category}" >&2; exit 1; }
+    chosen_value="$(basename -- "$chosen_path")"
+else
+    if [[ -f "$selector" ]]; then
+        chosen_path="$(readlink -f -- "$selector")"
+    elif [[ "$selector" == /* ]]; then
+        echo "wallpaper-set: no existe el archivo $selector" >&2
+        exit 1
+    else
+        # Buscar por nombre (relativo) entre los items listados.
+        chosen_path="$(printf '%s' "$list_json" | jq -r --arg name "$selector" '
+            [ .categories[].items[] | select(.name == $name or .path == $name) | .path ] | first // empty
+        ' 2>/dev/null || true)"
+    fi
+    [[ -n "$chosen_path" && -f "$chosen_path" ]] || { echo "wallpaper-set: no se encontró el fondo '$selector'" >&2; exit 1; }
+    chosen_value="$selector"
+    if [[ "$chosen_value" == /* ]]; then
+        # Si está dentro de un dir configurado, guardar ruta relativa al dir.
+        while IFS= read -r d; do
+            [[ -n "$d" ]] || continue
+            d="${d/#\~/$HOME}"
+            case "$chosen_path" in
+                "$d"/*) chosen_value="${chosen_path#"$d"/}"; break ;;
+            esac
+        done < <(awk -F= '/^[[:space:]]*dir[[:space:]]*=/{sub(/^[^=]*=/,""); gsub(/^[ \t]+|[ \t]+$/, ""); print}' "$CONFIG_FILE" 2>/dev/null)
+    fi
+fi
+
+# 2) actualizar (o añadir) la asignación del monitor en wallpapers.conf.
+mkdir -p "$CONFIG_DIR"
+[[ -f "$CONFIG_FILE" ]] || : > "$CONFIG_FILE"
+python3 - "$CONFIG_FILE" "$target" "$chosen_value" <<'PY'
+import sys
+from pathlib import Path
+
+config = Path(sys.argv[1])
+monitor, value = sys.argv[2], sys.argv[3]
+lines = config.read_text(encoding="utf-8").splitlines() if config.exists() else []
+out = []
+found = False
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in line:
+        key = line.split("=", 1)[0].strip()
+        if key == monitor:
+            out.append(f"{monitor} = {value}")
+            found = True
+            continue
+    out.append(line)
+if not found:
+    out.append(f"{monitor} = {value}")
+config.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+
+# 3) aplicar el fondo al monitor (incluye la generación de la paleta).
+"$SCRIPT_DIR/wallpaper-apply" --monitor "$target"

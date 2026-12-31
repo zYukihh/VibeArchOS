@@ -1,0 +1,15 @@
+# Editores / temporales
+*~
+*.swp
+*.tmp
+.DS_Store
+
+# Logs y cachés locales
+*.log
+.cache/
+
+# Fondos personales (no se versionan: añádelos en ~/.config/wallpapers/custom)
+wallpapers/.config/wallpapers/wallpapers.conf
+
+# Paleta generada de Fuzzel (la crea fuzzel-theme-sync / install.sh)
+fuzzel/.config/fuzzel/colors.ini

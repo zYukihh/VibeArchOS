@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""qs-greeter-info: imprime en una línea JSON los usuarios locales y las
+sesiones gráficas instaladas para el greeter propio (qs-greeter).
+
+Formato:
+  {"version":1,"host":"...","users":[{"name":"alex","fullName":"","uid":1000}],
+   "sessions":[{"id":"hyprland","name":"Hyprland","exec":["/usr/bin/start-hyprland"],
+                "desktopNames":"Hyprland","type":"wayland","source":"/usr/share/wayland-sessions/hyprland.desktop"}]}
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pwd
+import shlex
+import shutil
+import socket
+
+SKIP_USERS = {"greeter", "nobody"}
+SKIP_SHELLS = {
+    "",
+    "/usr/bin/nologin",
+    "/sbin/nologin",
+    "/bin/nologin",
+    "/bin/false",
+    "/usr/bin/false",
+}
+FIELD_CODES = set("fFuUdDnNickvm")
+
+
+def locale_candidates() -> list[str]:
+    raw = (
+        os.environ.get("LC_ALL")
+        or os.environ.get("LC_MESSAGES")
+        or os.environ.get("LANG")
+        or "es_ES.UTF-8"
+    )
+    raw = raw.split(".")[0].split("@")[0].strip()
+    out: list[str] = []
+    if raw and raw not in ("C", "POSIX"):
+        out.append(raw)
+        if "_" in raw:
+            base = raw.split("_")[0]
+            if base not in out:
+                out.append(base)
+    for extra in ("es", "en"):
+        if extra not in out:
+            out.append(extra)
+    return out
+
+
+def read_users() -> list[dict]:
+    users: list[dict] = []
+    try:
+        entries = pwd.getpwall()
+    except Exception:  # noqa: BLE001
+        return users
+    for entry in entries:
+        if entry.pw_uid < 1000 or entry.pw_uid >= 60000:
+            continue
+        if entry.pw_name in SKIP_USERS:
+            continue
+        if (entry.pw_shell or "") in SKIP_SHELLS:
+            continue
+        gecos = (entry.pw_gecos or "").split(",")[0].strip()
+        users.append(
+            {"name": entry.pw_name, "fullName": gecos, "uid": entry.pw_uid}
+        )
+    users.sort(key=lambda u: u["uid"])
+    return users
+
+
+def parse_desktop(path: str) -> dict[str, str]:
+    entry: dict[str, str] = {}
+    section = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1]
+                    continue
+                if section != "Desktop Entry" or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if key not in entry:
+                    entry[key] = value
+    except OSError:
+        return {}
+    return entry
+
+
+def localized(entry: dict[str, str], key: str) -> str:
+    for loc in locale_candidates():
+        value = entry.get(f"{key}[{loc}]", "").strip()
+        if value:
+            return value
+    return entry.get(key, "").strip()
+
+
+def clean_exec(raw: str) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "%" and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            if nxt == "%":
+                out.append("%")
+            elif nxt in FIELD_CODES:
+                i += 2
+                continue
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out).strip()
+    if not cleaned:
+        return []
+    try:
+        return shlex.split(cleaned)
+    except ValueError:
+        return cleaned.split()
+
+
+def read_sessions() -> list[dict]:
+    sessions: list[dict] = []
+    patterns = (
+        ("wayland", "/usr/share/wayland-sessions/*.desktop"),
+        ("x11", "/usr/share/xsessions/*.desktop"),
+    )
+    for kind, pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            entry = parse_desktop(path)
+            if not entry:
+                continue
+            if entry.get("Hidden", "false").lower() == "true":
+                continue
+            if entry.get("NoDisplay", "false").lower() == "true":
+                continue
+            if entry.get("Type", "Application") != "Application":
+                continue
+            name = localized(entry, "Name")
+            exec_line = entry.get("Exec", "").strip()
+            if not name or not exec_line:
+                continue
+            try_exec = entry.get("TryExec", "").strip()
+            if try_exec:
+                if shutil.which(try_exec) is None and not os.path.exists(try_exec):
+                    continue
+            cmd = clean_exec(exec_line)
+            if not cmd:
+                continue
+            sid = os.path.splitext(os.path.basename(path))[0]
+            # Las variantes gestionadas por uwsm no se ofrecen desde greetd.
+            if os.path.basename(cmd[0]) == "uwsm" or "uwsm" in sid.lower():
+                continue
+            desktop_names = entry.get("DesktopNames", "").strip()
+            if not desktop_names:
+                desktop_names = name.split()[0]
+            sessions.append(
+                {
+                    "id": sid,
+                    "name": name,
+                    "exec": cmd,
+                    "desktopNames": desktop_names,
+                    "type": kind,
+                    "source": path,
+                }
+            )
+
+    sessions.sort(
+        key=lambda s: (0 if s["type"] == "wayland" else 1, s["name"].lower())
+    )
+    unique: list[dict] = []
+    seen: set[str] = set()
+    for session in sessions:
+        if session["name"] in seen:
+            continue
+        seen.add(session["name"])
+        unique.append(session)
+    return unique
+
+
+def main() -> int:
+    payload = {
+        "version": 1,
+        "host": socket.gethostname(),
+        "users": read_users(),
+        "sessions": read_sessions(),
+    }
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Selector de emojis con Fuzzel: elige y copia el emoji al portapapeles.
+
+Uso: emoji-picker [--append]   (--append pega el emoji en la ventana activa
+con wtype/ydotool si están disponibles; si no, solo copia).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+
+# (emoji, nombre, palabras clave)
+EMOJIS = [
+    ("😀", "cara sonriente", "feliz alegre smile"),
+    ("😃", "cara sonriente ojos grandes", "feliz smile"),
+    ("😄", "cara riendo", "feliz risa"),
+    ("😁", "cara radiante", "risa dientes"),
+    ("😆", "cara riendo fuerte", "risa jaja"),
+    ("😅", "cara con sudor", "risa nerviosa uff"),
+    ("😂", "lágrimas de risa", "jaja lol"),
+    ("🤣", "tirado de risa", "jaja lol rofl"),
+    ("😊", "cara sonrojada", "feliz timido"),
+    ("😇", "cara con aureola", "angel santo"),
+    ("🙂", "cara sonriendo", "sonrisa"),
+    ("😉", "guiño", "wink"),
+    ("😍", "ojos de corazón", "amor enamorado"),
+    ("🥰", "cara con corazones", "amor"),
+    ("😘", "beso", "amor beso"),
+    ("😋", "cara saboreando", "rico ñam"),
+    ("😎", "gafas de sol", "guay cool"),
+    ("🤩", "ojos de estrella", "increible"),
+    ("🥳", "cara de fiesta", "celebrar cumple"),
+    ("😏", "cara pícara", "sonrisa"),
+    ("😒", "cara de aburrimiento", "meh"),
+    ("😞", "cara decepcionada", "triste"),
+    ("😔", "cara pensativa", "triste"),
+    ("😟", "cara preocupada", "preocupado"),
+    ("😢", "cara llorando", "triste llanto"),
+    ("😭", "llorando fuerte", "triste llanto"),
+    ("😤", "cara resoplando", "enfado"),
+    ("😡", "cara enfadada", "rojo rabia"),
+    ("🤬", "símbolos en la boca", "insultos"),
+    ("😱", "cara gritando de miedo", "shock"),
+    ("😨", "cara temerosa", "miedo"),
+    ("😰", "cara con sudor frío", "ansiedad"),
+    ("🤔", "cara pensando", "pensar duda"),
+    ("🤨", "ceja levantada", "duda"),
+    ("😐", "cara neutra", "serio"),
+    ("🙄", "ojos en blanco", "uff"),
+    ("😴", "cara durmiendo", "sueño zzz"),
+    ("🤤", "cara babeando", "rico"),
+    ("🥴", "cara mareada", "borracho"),
+    ("🤯", "cabeza explotando", "mind blown"),
+    ("🥺", "cara suplicante", "porfa"),
+    ("😬", "cara tensa", "nervios"),
+    ("🙃", "cara al revés", "ironia"),
+    ("🤗", "cara abrazando", "abrazo"),
+    ("🤫", "cara callando", "silencio"),
+    ("🤭", "cara riendo tapada", "risa"),
+    ("😶", "cara sin boca", "callado"),
+    ("😑", "cara inexpresiva", "serio"),
+    ("🤪", "cara loca", "loco"),
+    ("🥵", "cara de calor", "calor"),
+    ("🥶", "cara de frío", "frío"),
+    ("😵", "cara mareada", "mareado"),
+    ("🤐", "cremallera en la boca", "callar"),
+    ("😷", "mascarilla", "enfermo"),
+    ("🤒", "termómetro", "fiebre"),
+    ("🤕", "venda", "herido"),
+    ("👍", "pulgar arriba", "ok bien like"),
+    ("👎", "pulgar abajo", "mal dislike"),
+    ("👌", "ok", "perfecto bien"),
+    ("✌️", "victoria", "paz"),
+    ("🤞", "dedos cruzados", "suerte"),
+    ("🤟", "te quiero", "amor"),
+    ("🤘", "cuernos", "rock"),
+    ("👏", "aplausos", "bravo"),
+    ("🙌", "manos arriba", "celebrar"),
+    ("🙏", "manos juntas", "gracias porfa"),
+    ("🤝", "apretón de manos", "trato acuerdo"),
+    ("💪", "brazo musculoso", "fuerza"),
+    ("👀", "ojos", "mirar"),
+    ("🧠", "cerebro", "pensar"),
+    ("❤️", "corazón rojo", "amor"),
+    ("🧡", "corazón naranja", "amor"),
+    ("💛", "corazón amarillo", "amor"),
+    ("💚", "corazón verde", "amor"),
+    ("💙", "corazón azul", "amor"),
+    ("💜", "corazón morado", "amor"),
+    ("🖤", "corazón negro", "amor"),
+    ("🤍", "corazón blanco", "amor"),
+    ("💔", "corazón roto", "triste"),
+    ("💕", "dos corazones", "amor"),
+    ("💖", "corazón brillante", "amor"),
+    ("💯", "cien puntos", "perfecto"),
+    ("🔥", "fuego", "caliente genial"),
+    ("✨", "brillos", "magia"),
+    ("⭐", "estrella", "favorito"),
+    ("🌟", "estrella brillante", "genial"),
+    ("💫", "mareo", "estrellas"),
+    ("⚡", "rayo", "energia"),
+    ("💥", "explosión", "boom"),
+    ("💢", "enfado", "ira"),
+    ("💤", "dormir", "zzz"),
+    ("✅", "marca verde", "ok hecho"),
+    ("❌", "cruz roja", "mal no"),
+    ("❎", "botón cruz", "no"),
+    ("✔️", "check", "ok"),
+    ("⚠️", "advertencia", "aviso"),
+    ("❓", "interrogación", "pregunta"),
+    ("❕", "exclamación", "aviso"),
+    ("❗", "exclamación roja", "importante"),
+    ("💡", "bombilla", "idea"),
+    ("🎉", "confeti", "fiesta celebrar"),
+    ("🎊", "bola de confeti", "fiesta"),
+    ("🎁", "regalo", "cumple"),
+    ("🏆", "trofeo", "ganar"),
+    ("🥇", "medalla de oro", "primero"),
+    ("🎯", "diana", "objetivo"),
+    ("🚀", "cohete", "lanzar"),
+    ("💰", "bolsa de dinero", "dinero"),
+    ("💸", "dinero volando", "gastar"),
+    ("💎", "diamante", "joya"),
+    ("🔧", "llave inglesa", "arreglar"),
+    ("🔨", "martillo", "herramienta"),
+    ("⚙️", "engranaje", "ajustes"),
+    ("💻", "portátil", "ordenador"),
+    ("🖥️", "monitor", "pc"),
+    ("⌨️", "teclado", "escribir"),
+    ("📱", "móvil", "telefono"),
+    ("🔍", "lupa", "buscar"),
+    ("📌", "chincheta", "fijar"),
+    ("📎", "clip", "adjuntar"),
+    ("📝", "nota", "escribir"),
+    ("📅", "calendario", "fecha"),
+    ("📷", "cámara", "foto"),
+    ("🎵", "nota musical", "musica"),
+    ("🎶", "notas musicales", "musica"),
+    ("🎮", "mando", "juego"),
+    ("🎬", "claqueta", "pelicula"),
+    ("🎨", "paleta", "arte"),
+    ("☕", "café", "cafe"),
+    ("🍕", "pizza", "comida"),
+    ("🍔", "hamburguesa", "comida"),
+    ("🍣", "sushi", "comida"),
+    ("🥗", "ensalada", "comida sano"),
+    ("🍎", "manzana", "fruta"),
+    ("🍺", "cerveza", "birra"),
+    ("🍷", "vino", "copa"),
+    ("🌙", "luna", "noche"),
+    ("☀️", "sol", "dia"),
+    ("⚡", "rayo", "energia"),
+    ("🌈", "arcoíris", "color"),
+    ("🌸", "flor", "sakura"),
+    ("🌊", "ola", "mar"),
+    ("❄️", "copo de nieve", "frío invierno"),
+    ("🐱", "gato", "michi"),
+    ("🐶", "perro", "dog"),
+    ("🦊", "zorro", "fox"),
+    ("🐢", "tortuga", "turtle"),
+    ("🐍", "serpiente", "snake"),
+    ("🦋", "mariposa", "butterfly"),
+    ("👻", "fantasma", "ghost"),
+    ("💀", "calavera", "muerte"),
+    ("👽", "alien", "extraterrestre"),
+    ("🤖", "robot", "bot"),
+    ("👑", "corona", "rey"),
+    ("🎵", "música", "nota"),
+    ("🔒", "candado", "seguridad"),
+    ("🔑", "llave", "abrir"),
+    ("📁", "carpeta", "archivo"),
+    ("📂", "carpeta abierta", "archivo"),
+    ("📄", "documento", "archivo"),
+    ("🗑️", "papelera", "borrar"),
+    ("⏰", "despertador", "alarma"),
+    ("⏳", "reloj de arena", "tiempo"),
+    ("🔄", "flechas circulares", "recargar"),
+    ("➡️", "flecha derecha", "siguiente"),
+    ("⬅️", "flecha izquierda", "atras"),
+    ("⬆️", "flecha arriba", "subir"),
+    ("⬇️", "flecha abajo", "bajar"),
+    ("🏠", "casa", "home"),
+    ("❤️‍🔥", "corazón en llamas", "amor fuego"),
+    ("✨", "destellos", "brillo"),
+]
+
+
+def find_fuzzel():
+    for candidate in (shutil.which("fuzzel"), os.path.expanduser("~/.local/bin/fuzzel")):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def copy_emoji(emoji):
+    if shutil.which("wl-copy"):
+        try:
+            subprocess.run(["wl-copy"], input=emoji.encode("utf-8"), check=False, timeout=3)
+        except Exception:
+            pass
+
+
+def paste_emoji(emoji):
+    # Si hay wtype o ydotool, escribe el emoji en la ventana activa.
+    for tool in (["wtype", emoji], ["ydotool", "type", "--", emoji]):
+        if shutil.which(tool[0]):
+            try:
+                subprocess.Popen(tool, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except Exception:
+                pass
+
+
+def main():
+    fuzzy = find_fuzzel()
+    if fuzzy is None:
+        print("emoji-picker: fuzzel no está instalado / fuzzel is not installed", file=sys.stderr)
+        return 1
+    # Fuzzel usa --dmenu (stdin -> stdout). Cada línea: emoji + espacios + nombre.
+    seen = set()
+    lines = []
+    for emoji, name, keys in EMOJIS:
+        if emoji in seen:
+            continue
+        seen.add(emoji)
+        lines.append(f"{emoji}  {name}  -  {keys}")
+    # Sincroniza la paleta del lanzador con el tema activo.
+    sync = os.path.expanduser("~/.local/bin/fuzzel-theme-sync")
+    colors = os.path.expanduser("~/.cache/wallpaper-theme/colors.json")
+    if os.access(sync, os.X_OK) and os.path.isfile(colors):
+        try:
+            subprocess.run([sync, colors], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        except Exception:
+            pass
+    lang_raw = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    spanish = lang_raw.lower().startswith("es")
+    placeholder = "Buscar emoji…" if spanish else "Search emoji…"
+    proc = subprocess.run(
+        [fuzzy, "--dmenu", "--prompt=Emoji ❯ ", f"--placeholder={placeholder}", "--width=52", "--lines=12"],
+        input="\n".join(lines) + "\n",
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    choice = proc.stdout.strip()
+    if not choice:
+        return 0
+    emoji = choice.split()[0]
+    if not emoji:
+        return 0
+    copy_emoji(emoji)
+    if "--append" in sys.argv:
+        paste_emoji(emoji)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
